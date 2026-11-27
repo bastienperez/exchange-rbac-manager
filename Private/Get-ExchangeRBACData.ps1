@@ -6,10 +6,13 @@ function Get-RBACNormalizedName {
     # Only the known Microsoft backing-group names carry a tenant-specific suffix
     # (a number or a hex hash). Normalise just those, never an arbitrary custom name.
     $backingPrefixes = @('TenantAdmins', 'ExchangeServiceAdmins', 'HelpdeskAdmins', 'GlobalReaders',
-        'SecurityAdmins', 'SecurityReaders', 'MailboxAdmins', 'ISVMailboxUsers', 'RIM-MailboxAdmins')
+        'SecurityAdmins', 'SecurityReaders', 'MailboxAdmins', 'ISVMailboxUsers')
     foreach ($prefix in $backingPrefixes) {
-        if ($Name -match ('^' + [regex]::Escape($prefix) + '[-_]?-?[0-9a-fA-F]{5,}$')) { return $prefix }
+        # Exact Microsoft format only: Prefix_<number> (optionally negative).
+        if ($Name -match ('^' + [regex]::Escape($prefix) + '_-?\d{5,}$')) { return $prefix }
     }
+    # RIM backing group: RIM-MailboxAdmins<32 hex>.
+    if ($Name -match '^RIM-MailboxAdmins[0-9a-fA-F]{16,}$') { return 'RIM-MailboxAdmins' }
     return $Name
 }
 

@@ -191,8 +191,8 @@ function Compare-RBACState {
 
     # ---------------- Role groups (existence + scalar properties) ----------------
     if ($Category -contains 'RoleGroups') {
-        $baseMap = Get-RBACByName $Baseline.RoleGroups -Normalize
-        $currMap = Get-RBACByName $Current.RoleGroups -Normalize
+        $baseMap = Get-RBACByName $Baseline.RoleGroups -Normalize:$AgainstReference
+        $currMap = Get-RBACByName $Current.RoleGroups -Normalize:$AgainstReference
 
         foreach ($name in $baseMap.Keys) {
             if (-not $currMap.ContainsKey($name)) {
@@ -223,8 +223,8 @@ function Compare-RBACState {
 
     # ---------------- Members (per role group present in both) ----------------
     if ($Category -contains 'Members') {
-        $baseMap = Get-RBACByName $Baseline.RoleGroups -Normalize
-        $currMap = Get-RBACByName $Current.RoleGroups -Normalize
+        $baseMap = Get-RBACByName $Baseline.RoleGroups -Normalize:$AgainstReference
+        $currMap = Get-RBACByName $Current.RoleGroups -Normalize:$AgainstReference
         foreach ($name in $baseMap.Keys) {
             if ($currMap.ContainsKey($name)) {
                 $baseMembers = @($baseMap[$name].Members | ForEach-Object { "$_" })
