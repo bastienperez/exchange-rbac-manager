@@ -1,3 +1,57 @@
+# Strip a tenant-specific numeric suffix from a backing-group name
+# (e.g. TenantAdmins_645169969 -> TenantAdmins), so names match across tenants.
+function Get-RBACNormalizedName {
+    param([string]$Name)
+    if ([string]::IsNullOrEmpty($Name)) { return $Name }
+    # Only the known Microsoft backing-group names carry a tenant-specific suffix
+    # (a number or a hex hash). Normalise just those, never an arbitrary custom name.
+    $backingPrefixes = @('TenantAdmins', 'ExchangeServiceAdmins', 'HelpdeskAdmins', 'GlobalReaders',
+        'SecurityAdmins', 'SecurityReaders', 'MailboxAdmins', 'ISVMailboxUsers', 'RIM-MailboxAdmins')
+    foreach ($prefix in $backingPrefixes) {
+        if ($Name -match ('^' + [regex]::Escape($prefix) + '[-_]?-?[0-9a-fA-F]{5,}$')) { return $prefix }
+    }
+    return $Name
+}
+
+# The Microsoft built-in RBAC reference shipped with the module (Data/BuiltInBaseline.json):
+# the standard role groups, roles and their cmdlets. Presence in it is the source
+# of truth for 'built-in vs new'. Loaded once and cached. No tenant data inside.
+$script:RBACBuiltInReference = $null
+function Get-RBACBuiltInReference {
+    if ($null -ne $script:RBACBuiltInReference) { return $script:RBACBuiltInReference }
+    $empty = [PSCustomObject]@{ RoleGroups = @{}; Roles = @{}; Scopes = @{} }
+    $path = Join-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -ChildPath 'Data/BuiltInBaseline.json'
+    if (-not (Test-Path -LiteralPath $path)) {
+        $script:RBACBuiltInReference = $empty
+        return $script:RBACBuiltInReference
+    }
+    try {
+        $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $roleGroups = @{}
+        foreach ($g in @($json.RoleGroups)) { $roleGroups[(Get-RBACNormalizedName "$($g.Name)").ToLowerInvariant()] = $true }
+        $roles = @{}
+        foreach ($r in @($json.Roles)) { $roles["$($r.Name)".Trim().ToLowerInvariant()] = $true }
+        $scopes = @{}
+        foreach ($s in @($json.Scopes)) { $scopes["$($s.Name)".Trim().ToLowerInvariant()] = $true }
+        $script:RBACBuiltInReference = [PSCustomObject]@{ RoleGroups = $roleGroups; Roles = $roles; Scopes = $scopes }
+    }
+    catch {
+        Write-Host "[!] Could not read the built-in reference: $($_.Exception.Message). Falling back to heuristics." -ForegroundColor Yellow
+        $script:RBACBuiltInReference = $empty
+    }
+    return $script:RBACBuiltInReference
+}
+
+# Is this name a Microsoft built-in, per the shipped reference? Type: RoleGroups, Roles or Scopes.
+function Test-RBACReferenceBuiltIn {
+    param([string]$Name, [ValidateSet('RoleGroups', 'Roles', 'Scopes')][string]$Type)
+    $reference = Get-RBACBuiltInReference
+    $set = $reference.$Type
+    if (($null -eq $set) -or ($set.Count -eq 0)) { return $null }   # no reference: caller falls back
+    $key = (Get-RBACNormalizedName "$Name").Trim().ToLowerInvariant()
+    return [bool]$set.ContainsKey($key)
+}
+
 function Get-RBACRoleGroups {
     <#
     .SYNOPSIS
@@ -65,8 +119,11 @@ function Get-RBACRoleGroups {
         if (-not $roleGroups) { return @() }
 
         $displayData = foreach ($g in $roleGroups) {
-            $isBuiltIn = Test-IsBuiltInRoleGroup -Group $g `
-                          -Names $builtInRoleGroupNames -Prefixes $builtInRoleGroupPrefixes
+            # Built-in if the reference knows it (role group names are unique, so a
+            # match is authoritative) OR the curated/heuristic signal says so. The
+            # reference only upgrades to built-in, it never overrides the heuristic.
+            $refBuiltIn = Test-RBACReferenceBuiltIn -Name $g.Name -Type 'RoleGroups'
+            $isBuiltIn = ($refBuiltIn -eq $true) -or (Test-IsBuiltInRoleGroup -Group $g -Names $builtInRoleGroupNames -Prefixes $builtInRoleGroupPrefixes)
             $origin = if ($isBuiltIn) { 'Built-in' } else { 'Custom' }
 
             [PSCustomObject]@{
@@ -120,7 +177,12 @@ function Get-RBACRoles {
         }
 
         foreach ($r in $roles) {
-            $isBuiltIn = $r.IsRootRole -or $r.IsEndUserRole -or $parentNames.ContainsKey([string]$r.Name)
+            # Built-in if the reference knows it (it upgrades Microsoft roles like
+            # RIM and Places that the heuristic alone missed; role names are unique)
+            # OR the IsRootRole / parent heuristic says so. The reference only
+            # upgrades to built-in, it never marks a heuristic-built-in role Custom.
+            $refBuiltIn = Test-RBACReferenceBuiltIn -Name $r.Name -Type 'Roles'
+            $isBuiltIn = ($refBuiltIn -eq $true) -or $r.IsRootRole -or $r.IsEndUserRole -or $parentNames.ContainsKey([string]$r.Name)
             $origin = if ($isBuiltIn) { 'Built-in' } else { 'Custom' }
             $r | Add-Member -NotePropertyName 'Origin' -NotePropertyValue $origin -Force
         }
@@ -182,6 +244,15 @@ function Get-RBACRoleAssignments {
                     RecipientWriteScope       = $writeScope
                     CustomRecipientReadScope  = $_.CustomRecipientReadScope
                     CustomRecipientWriteScope = $_.CustomRecipientWriteScope
+                    # Every scope field, so the drift report catches a change in
+                    # any of them (not only the friendly read/write labels).
+                    ExclusiveRecipientWriteScope     = $_.ExclusiveRecipientWriteScope
+                    CustomResourceScope              = $_.CustomResourceScope
+                    RecipientOrganizationalUnitScope = $_.RecipientOrganizationalUnitScope
+                    RecipientAdministrativeUnitScope = $_.RecipientAdministrativeUnitScope
+                    CustomConfigWriteScope           = $_.CustomConfigWriteScope
+                    ConfigWriteScope                 = $_.ConfigWriteScope
+                    ConfigReadScope                  = $_.ConfigReadScope
                     ReadScopeDetails          = $_.ReadScopeDetails
                     WriteScopeDetails         = $_.WriteScopeDetails
                 }
@@ -391,4 +462,200 @@ function Get-RBACSessionCmdlets {
         }
     }
     return @($rows)
+}
+function Get-RBACUserEffectiveRoles {
+    <#
+    .SYNOPSIS
+        Resolve a user's effective RBAC role assignments (direct and via role groups).
+    .DESCRIPTION
+        Walks the role assignments and keeps those that reach the user, either because
+        the assignee name matches the user or because the user is a member of an
+        assigned role group. Returns one row per effective role with the path (Via),
+        read scope and write scope. This is the CLI counterpart of the User Rights
+        section of the GUI.
+    .PARAMETER User
+        UPN or alias (or any fragment) to resolve.
+    .PARAMETER Assignments
+        Optional pre-collected output of Get-RBACRoleAssignments, to avoid re-querying
+        Exchange when the caller already has it.
+    .EXAMPLE
+        Get-RBACUserEffectiveRoles -User 'john@contoso.com'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$User,
+        [Parameter()]                   [object[]]$Assignments
+    )
+
+    if ((-not $Assignments) -or (@($Assignments).Count -eq 0)) {
+        $Assignments = @(Get-RBACRoleAssignments)
+    }
+
+    [System.Collections.Generic.List[PSCustomObject]]$matchesList = @()
+    foreach ($assignment in @($Assignments)) {
+        $hit = $false
+        $via = ''
+
+        $assigneeName = "$($assignment.RoleAssignee)"
+        if ($assigneeName -like "*$User*") {
+            $hit = $true
+            $via = 'Direct or named'
+        }
+
+        if ((-not $hit) -and ("$($assignment.RoleAssigneeType)" -eq 'RoleGroup')) {
+            try {
+                $group = Get-RoleGroup -Identity $assignment.RoleAssignee -ErrorAction SilentlyContinue
+                if (($group) -and ($group.Members | Where-Object { "$_" -like "*$User*" })) {
+                    $hit = $true
+                    $via = "via $($assignment.RoleAssignee)"
+                }
+            }
+            catch { }
+        }
+
+        if ($hit) {
+            $matchesList.Add([PSCustomObject][ordered]@{
+                    User       = $User
+                    Role       = $assignment.Role
+                    Via        = $via
+                    ReadScope  = $assignment.RecipientReadScope
+                    WriteScope = $assignment.RecipientWriteScope
+                })
+        }
+    }
+
+    return $matchesList
+}
+
+function Get-RBACCommandRoles {
+    <#
+    .SYNOPSIS
+        List the management roles that grant a given cmdlet.
+    .DESCRIPTION
+        Wraps Get-ManagementRole -Cmdlet and tags each returned role with an Origin
+        (Built-in vs Custom). CLI counterpart of the GUI's Command Lookup section.
+    .PARAMETER Cmdlet
+        The cmdlet to look up (e.g. 'Set-Mailbox').
+    .EXAMPLE
+        Get-RBACCommandRoles -Cmdlet 'Set-Mailbox'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Cmdlet
+    )
+
+    try {
+        $roles = @(Get-ManagementRole -Cmdlet $Cmdlet -ErrorAction Stop)
+    }
+    catch {
+        throw "Failed to look up roles granting '$Cmdlet': $($_.Exception.Message)"
+    }
+
+    [System.Collections.Generic.List[PSCustomObject]]$rows = @()
+    foreach ($role in $roles) {
+        $isBuiltIn = $role.IsRootRole -or $role.IsEndUserRole
+        $origin = if ($isBuiltIn) { 'Built-in' } else { 'Custom' }
+        $rows.Add([PSCustomObject][ordered]@{
+                Cmdlet      = $Cmdlet
+                RoleName    = $role.Name
+                RoleType    = $role.RoleType
+                Origin      = $origin
+                Description = $role.Description
+            })
+    }
+
+    return $rows
+}
+
+function Get-RBACAuditLog {
+    <#
+    .SYNOPSIS
+        Query the Exchange admin audit log for the last N days.
+    .DESCRIPTION
+        Wraps Search-AdminAuditLog and projects each entry to a flat row. CLI
+        counterpart of the GUI's Audit Log section.
+    .PARAMETER Days
+        Number of days back to query (default 7).
+    .EXAMPLE
+        Get-RBACAuditLog -Days 30
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()] [int]$Days = 7,
+        # Cap on the number of audit entries read. 'Unlimited' reads them all.
+        [Parameter()] [string]$ResultSize = 'Unlimited'
+    )
+
+    try {
+        $endDate = Get-Date
+        $startDate = $endDate.AddDays(-$Days)
+        $searchParams = @{
+            StartDate   = $startDate
+            EndDate     = $endDate
+            ResultSize  = $ResultSize
+            ErrorAction = 'Stop'
+        }
+        $raw = @(Search-AdminAuditLog @searchParams)
+    }
+    catch {
+        throw "Search-AdminAuditLog failed: $($_.Exception.Message)"
+    }
+    # Warn when a numeric cap was hit, so a truncated log is never read as complete.
+    if (($ResultSize -ne 'Unlimited') -and ($raw.Count -ge [int]$ResultSize)) {
+        Write-Host "[!] The audit log hit the ResultSize cap of $ResultSize entries: results may be truncated. Use -ResultSize Unlimited or a larger value." -ForegroundColor Yellow
+    }
+
+    [System.Collections.Generic.List[PSCustomObject]]$rows = @()
+    foreach ($entry in $raw) {
+        [System.Collections.Generic.List[string]]$paramParts = @()
+        foreach ($cmdletParameter in @($entry.CmdletParameters)) {
+            $paramParts.Add("$($cmdletParameter.Name)=$($cmdletParameter.Value)")
+        }
+        $parameters = ($paramParts -join '; ')
+
+        $runDate = $entry.RunDate
+        $timestamp = if ($runDate) { $runDate.ToString('yyyy-MM-dd HH:mm:ss') } else { '' }
+
+        $rows.Add([PSCustomObject][ordered]@{
+                Timestamp  = $timestamp
+                Caller     = $entry.Caller
+                Cmdlet     = $entry.CmdletName
+                Object     = $entry.ObjectModified
+                Parameters = $parameters
+                Succeeded  = $entry.Succeeded
+            })
+    }
+
+    return $rows
+}
+
+function Get-RBACRoleEntries {
+    <#
+    .SYNOPSIS
+        Return the cmdlet names a management role grants (its role entries).
+    .DESCRIPTION
+        Wraps Get-ManagementRoleEntry '<Role>\*' and returns the sorted, unique set of
+        cmdlet names. Used to capture the cmdlets of a role in the baseline.
+    .PARAMETER Role
+        The management role name.
+    .EXAMPLE
+        Get-RBACRoleEntries -Role 'Mail Recipients'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Role
+    )
+
+    # The role name is an Exchange identity: pass it as-is ('<Role>\*' selects
+    # this role's entries). PowerShell wildcard escaping does not apply here.
+    # Do not fail open: a read error must not look like a role with no cmdlets,
+    # which the drift report would show as every cmdlet removed. Fail loud.
+    try {
+        $entries = @(Get-ManagementRoleEntry -Identity "$Role\*" -ErrorAction Stop)
+    }
+    catch {
+        throw "Failed to read the role entries of '$Role': $($_.Exception.Message). The drift report will not compare it against an empty set."
+    }
+
+    return @($entries | ForEach-Object { "$($_.Name)" } | Sort-Object -Unique)
 }
