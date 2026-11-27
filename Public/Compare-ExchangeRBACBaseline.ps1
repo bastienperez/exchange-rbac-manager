@@ -33,7 +33,7 @@ function Compare-ExchangeRBACBaseline {
     param(
         [Parameter()] [string]$BaselinePath,
         [Parameter()]
-        [ValidateSet('RoleGroups', 'Roles', 'RoleEntries', 'Assignments', 'Members', 'Scopes')]
+        [ValidateSet('RoleGroups', 'Roles', 'RoleEntries', 'Assignments', 'Applications', 'Members', 'Scopes')]
         [string[]]$Category,
         [Parameter()]                   [switch]$ExportToExcel,
         [Parameter()]                   [string]$Path
@@ -64,10 +64,13 @@ function Compare-ExchangeRBACBaseline {
         # The reference carries no assignments or members, so comparing those would
         # report everything as added: restrict to the structural categories for it.
         $Category = if ($usingReference) {
-            @('RoleGroups', 'Roles', 'RoleEntries', 'Scopes')
+            # Members and tenant Assignments are excluded (the reference has none),
+            # but Applications stays: a clean tenant has zero apps with Exchange
+            # RBAC, so any one shows as Added.
+            @('RoleGroups', 'Roles', 'RoleEntries', 'Scopes', 'Applications')
         }
         else {
-            @('RoleGroups', 'Roles', 'RoleEntries', 'Assignments', 'Members', 'Scopes')
+            @('RoleGroups', 'Roles', 'RoleEntries', 'Assignments', 'Applications', 'Members', 'Scopes')
         }
     }
 
