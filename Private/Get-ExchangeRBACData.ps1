@@ -1,3 +1,57 @@
+# Strip a tenant-specific numeric suffix from a backing-group name
+# (e.g. TenantAdmins_645169969 -> TenantAdmins), so names match across tenants.
+function Get-RBACNormalizedName {
+    param([string]$Name)
+    if ([string]::IsNullOrEmpty($Name)) { return $Name }
+    # Only the known Microsoft backing-group names carry a tenant-specific suffix
+    # (a number or a hex hash). Normalise just those, never an arbitrary custom name.
+    $backingPrefixes = @('TenantAdmins', 'ExchangeServiceAdmins', 'HelpdeskAdmins', 'GlobalReaders',
+        'SecurityAdmins', 'SecurityReaders', 'MailboxAdmins', 'ISVMailboxUsers', 'RIM-MailboxAdmins')
+    foreach ($prefix in $backingPrefixes) {
+        if ($Name -match ('^' + [regex]::Escape($prefix) + '[-_]?-?[0-9a-fA-F]{5,}$')) { return $prefix }
+    }
+    return $Name
+}
+
+# The Microsoft built-in RBAC reference shipped with the module (Data/BuiltInBaseline.json):
+# the standard role groups, roles and their cmdlets. Presence in it is the source
+# of truth for 'built-in vs new'. Loaded once and cached. No tenant data inside.
+$script:RBACBuiltInReference = $null
+function Get-RBACBuiltInReference {
+    if ($null -ne $script:RBACBuiltInReference) { return $script:RBACBuiltInReference }
+    $empty = [PSCustomObject]@{ RoleGroups = @{}; Roles = @{}; Scopes = @{} }
+    $path = Join-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -ChildPath 'Data/BuiltInBaseline.json'
+    if (-not (Test-Path -LiteralPath $path)) {
+        $script:RBACBuiltInReference = $empty
+        return $script:RBACBuiltInReference
+    }
+    try {
+        $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $roleGroups = @{}
+        foreach ($g in @($json.RoleGroups)) { $roleGroups[(Get-RBACNormalizedName "$($g.Name)").ToLowerInvariant()] = $true }
+        $roles = @{}
+        foreach ($r in @($json.Roles)) { $roles["$($r.Name)".Trim().ToLowerInvariant()] = $true }
+        $scopes = @{}
+        foreach ($s in @($json.Scopes)) { $scopes["$($s.Name)".Trim().ToLowerInvariant()] = $true }
+        $script:RBACBuiltInReference = [PSCustomObject]@{ RoleGroups = $roleGroups; Roles = $roles; Scopes = $scopes }
+    }
+    catch {
+        Write-Host "[!] Could not read the built-in reference: $($_.Exception.Message). Falling back to heuristics." -ForegroundColor Yellow
+        $script:RBACBuiltInReference = $empty
+    }
+    return $script:RBACBuiltInReference
+}
+
+# Is this name a Microsoft built-in, per the shipped reference? Type: RoleGroups, Roles or Scopes.
+function Test-RBACReferenceBuiltIn {
+    param([string]$Name, [ValidateSet('RoleGroups', 'Roles', 'Scopes')][string]$Type)
+    $reference = Get-RBACBuiltInReference
+    $set = $reference.$Type
+    if (($null -eq $set) -or ($set.Count -eq 0)) { return $null }   # no reference: caller falls back
+    $key = (Get-RBACNormalizedName "$Name").Trim().ToLowerInvariant()
+    return [bool]$set.ContainsKey($key)
+}
+
 function Get-RBACRoleGroups {
     <#
     .SYNOPSIS
@@ -65,8 +119,11 @@ function Get-RBACRoleGroups {
         if (-not $roleGroups) { return @() }
 
         $displayData = foreach ($g in $roleGroups) {
-            $isBuiltIn = Test-IsBuiltInRoleGroup -Group $g `
-                          -Names $builtInRoleGroupNames -Prefixes $builtInRoleGroupPrefixes
+            # Built-in if the reference knows it (role group names are unique, so a
+            # match is authoritative) OR the curated/heuristic signal says so. The
+            # reference only upgrades to built-in, it never overrides the heuristic.
+            $refBuiltIn = Test-RBACReferenceBuiltIn -Name $g.Name -Type 'RoleGroups'
+            $isBuiltIn = ($refBuiltIn -eq $true) -or (Test-IsBuiltInRoleGroup -Group $g -Names $builtInRoleGroupNames -Prefixes $builtInRoleGroupPrefixes)
             $origin = if ($isBuiltIn) { 'Built-in' } else { 'Custom' }
 
             [PSCustomObject]@{
@@ -120,7 +177,12 @@ function Get-RBACRoles {
         }
 
         foreach ($r in $roles) {
-            $isBuiltIn = $r.IsRootRole -or $r.IsEndUserRole -or $parentNames.ContainsKey([string]$r.Name)
+            # Built-in if the reference knows it (it upgrades Microsoft roles like
+            # RIM and Places that the heuristic alone missed; role names are unique)
+            # OR the IsRootRole / parent heuristic says so. The reference only
+            # upgrades to built-in, it never marks a heuristic-built-in role Custom.
+            $refBuiltIn = Test-RBACReferenceBuiltIn -Name $r.Name -Type 'Roles'
+            $isBuiltIn = ($refBuiltIn -eq $true) -or $r.IsRootRole -or $r.IsEndUserRole -or $parentNames.ContainsKey([string]$r.Name)
             $origin = if ($isBuiltIn) { 'Built-in' } else { 'Custom' }
             $r | Add-Member -NotePropertyName 'Origin' -NotePropertyValue $origin -Force
         }

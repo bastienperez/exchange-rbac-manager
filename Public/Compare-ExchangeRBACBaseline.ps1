@@ -31,13 +31,23 @@ function Compare-ExchangeRBACBaseline {
     #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)] [string]$BaselinePath,
+        [Parameter()] [string]$BaselinePath,
         [Parameter()]
         [ValidateSet('RoleGroups', 'Roles', 'RoleEntries', 'Assignments', 'Members', 'Scopes')]
         [string[]]$Category,
         [Parameter()]                   [switch]$ExportToExcel,
         [Parameter()]                   [string]$Path
     )
+
+    $categoryGiven = ($Category) -and (@($Category).Count -gt 0)
+    $usingReference = $false
+    if ([string]::IsNullOrWhiteSpace($BaselinePath)) {
+        # No baseline given: compare against the Microsoft built-in reference shipped
+        # with the module, to show what is new or changed versus the standard set.
+        $BaselinePath = Join-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -ChildPath 'Data/BuiltInBaseline.json'
+        $usingReference = $true
+        Write-Host '[i] No baseline given: comparing against the Microsoft built-in reference shipped with the module.' -ForegroundColor Cyan
+    }
 
     if (-not (Test-Path -Path $BaselinePath)) {
         throw "Baseline file not found: $BaselinePath"
@@ -50,14 +60,21 @@ function Compare-ExchangeRBACBaseline {
         throw "Failed to read baseline JSON '$BaselinePath': $($_.Exception.Message)"
     }
 
-    if ((-not $Category) -or (@($Category).Count -eq 0)) {
-        $Category = @('RoleGroups', 'Roles', 'RoleEntries', 'Assignments', 'Members', 'Scopes')
+    if (-not $categoryGiven) {
+        # The reference carries no assignments or members, so comparing those would
+        # report everything as added: restrict to the structural categories for it.
+        $Category = if ($usingReference) {
+            @('RoleGroups', 'Roles', 'RoleEntries', 'Scopes')
+        }
+        else {
+            @('RoleGroups', 'Roles', 'RoleEntries', 'Assignments', 'Members', 'Scopes')
+        }
     }
 
     Write-Host '[i] Collecting current RBAC state...' -ForegroundColor Cyan
     $current = Get-RBACBaselineState
 
-    $differences = @(Compare-RBACState -Baseline $baseline -Current $current -Category $Category)
+    $differences = @(Compare-RBACState -Baseline $baseline -Current $current -Category $Category -AgainstReference:$usingReference)
 
     $diffCount = if ($differences) { $differences.Count } else { 0 }
 

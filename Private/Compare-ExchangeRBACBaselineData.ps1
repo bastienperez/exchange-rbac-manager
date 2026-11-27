@@ -130,7 +130,11 @@ function Compare-RBACState {
     param(
         [Parameter(Mandatory = $true)] $Baseline,
         [Parameter(Mandatory = $true)] $Current,
-        [Parameter(Mandatory = $true)] [string[]]$Category
+        [Parameter(Mandatory = $true)] [string[]]$Category,
+        # Only when comparing against the shipped built-in reference do we normalise
+        # volatile values (GUIDs, tenant suffixes). For a user-supplied tenant
+        # baseline we compare values exactly, so real scope/identity drift shows.
+        [switch]$AgainstReference
     )
 
     [System.Collections.Generic.List[PSCustomObject]]$differences = @()
@@ -155,20 +159,40 @@ function Compare-RBACState {
     }
 
     function Get-RBACByName {
-        param($Items)
+        param($Items, [switch]$Normalize)
         $map = @{}
         foreach ($item in @($Items)) {
             if (($item) -and ($item.Name)) {
-                $map["$($item.Name)"] = $item
+                $key = if ($Normalize) { Get-RBACNormalizedName "$($item.Name)" } else { "$($item.Name)" }
+                $map[$key] = $item
             }
         }
         return $map
     }
 
+    # Normalise a value for comparison so volatile per-tenant identifiers do not
+    # read as drift: GUIDs become <guid>, tenant-suffixed names drop their number.
+    function ConvertTo-RBACComparable {
+        param($Value)
+        if ($null -eq $Value) { return '' }
+        $text = "$Value"
+        $text = $text -replace '[0-9a-fA-F]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', '<guid>'
+        $text = $text -replace '_-?\d{5,}', ''
+        return $text
+    }
+
+    # Equal for the diff: exact for a user-supplied tenant baseline (so scope and
+    # identity drift is never hidden); volatile-normalised only against the reference.
+    function Test-RBACValueEqual {
+        param($A, $B)
+        if ($AgainstReference) { return (ConvertTo-RBACComparable $A) -eq (ConvertTo-RBACComparable $B) }
+        return ("$A" -eq "$B")
+    }
+
     # ---------------- Role groups (existence + scalar properties) ----------------
     if ($Category -contains 'RoleGroups') {
-        $baseMap = Get-RBACByName $Baseline.RoleGroups
-        $currMap = Get-RBACByName $Current.RoleGroups
+        $baseMap = Get-RBACByName $Baseline.RoleGroups -Normalize
+        $currMap = Get-RBACByName $Current.RoleGroups -Normalize
 
         foreach ($name in $baseMap.Keys) {
             if (-not $currMap.ContainsKey($name)) {
@@ -187,7 +211,9 @@ function Compare-RBACState {
                 foreach ($property in @('Description', 'Origin')) {
                     $baseValue = "$($baseObj.$property)"
                     $currValue = "$($currObj.$property)"
-                    if ($baseValue -ne $currValue) {
+                    # The shipped reference may not carry this property: skip it then.
+                    if ([string]::IsNullOrEmpty($baseValue)) { continue }
+                    if (-not (Test-RBACValueEqual $baseValue $currValue)) {
                         $differences.Add((New-RBACDiffRow 'RoleGroups' $name 'Modified' $property $baseValue $currValue))
                     }
                 }
@@ -197,8 +223,8 @@ function Compare-RBACState {
 
     # ---------------- Members (per role group present in both) ----------------
     if ($Category -contains 'Members') {
-        $baseMap = Get-RBACByName $Baseline.RoleGroups
-        $currMap = Get-RBACByName $Current.RoleGroups
+        $baseMap = Get-RBACByName $Baseline.RoleGroups -Normalize
+        $currMap = Get-RBACByName $Current.RoleGroups -Normalize
         foreach ($name in $baseMap.Keys) {
             if ($currMap.ContainsKey($name)) {
                 $baseMembers = @($baseMap[$name].Members | ForEach-Object { "$_" })
@@ -239,7 +265,7 @@ function Compare-RBACState {
                 foreach ($property in @('Origin', 'Parent', 'RoleType')) {
                     $baseValue = "$($baseObj.$property)"
                     $currValue = "$($currObj.$property)"
-                    if ($baseValue -ne $currValue) {
+                    if (-not (Test-RBACValueEqual $baseValue $currValue)) {
                         $differences.Add((New-RBACDiffRow 'Roles' $name 'Modified' $property $baseValue $currValue))
                     }
                 }
@@ -295,7 +321,7 @@ function Compare-RBACState {
                 foreach ($property in $properties) {
                     $baseValue = "$($baseObj.$property)"
                     $currValue = "$($currObj.$property)"
-                    if ($baseValue -ne $currValue) {
+                    if (-not (Test-RBACValueEqual $baseValue $currValue)) {
                         $differences.Add((New-RBACDiffRow 'Assignments' $name 'Modified' $property $baseValue $currValue))
                     }
                 }
@@ -326,7 +352,7 @@ function Compare-RBACState {
                 foreach ($property in $properties) {
                     $baseValue = "$($baseObj.$property)"
                     $currValue = "$($currObj.$property)"
-                    if ($baseValue -ne $currValue) {
+                    if (-not (Test-RBACValueEqual $baseValue $currValue)) {
                         $differences.Add((New-RBACDiffRow 'Scopes' $name 'Modified' $property $baseValue $currValue))
                     }
                 }
