@@ -5,7 +5,9 @@ function Invoke-ExchangeGUI {
     .DESCRIPTION
         Sidebar (8 sections) + content head + toolbar + data area + action bar + status bar.
         Section 7 is the embedded RBAC Visualizer (hub-and-spoke).
-        Section 8 is the Audit Log fed by Search-AdminAuditLog.
+        The Drift section compares the live tenant against the Microsoft
+        built-in reference via Compare-ExchangeRBACBaseline.
+        The last section is the Audit Log fed by Search-AdminAuditLog.
 
         Write actions: New / Edit / Copy / Delete on Role Groups (Roles,
         Assignments and Scopes are wired in subsequent commits). Default
@@ -438,6 +440,7 @@ function Invoke-ExchangeGUI {
           <ToggleButton x:Name="NavMyCmdlets"   Style="{StaticResource NavButton}" Content="≣   My Cmdlets"/>
           <Border Height="1" Background="#4DFFFFFF" Margin="18,8"/>
           <ToggleButton x:Name="NavVisualizer"  Style="{StaticResource NavButton}" Content="⤳   RBAC Visualizer"/>
+          <ToggleButton x:Name="NavDrift"       Style="{StaticResource NavButton}" Content="≠   Drift"/>
           <ToggleButton x:Name="NavAudit"       Style="{StaticResource NavButton}" Content="◷   Audit Log"/>
         </StackPanel>
 
@@ -898,7 +901,7 @@ function Invoke-ExchangeGUI {
     foreach ($n in @(
             'TenantLabel','TenantName','ConnPulse','ConnStatus','BtnConnect','BtnDisconnect','ChkUseWAM','BtnWamInfo','VersionLabel',
             'LinkLinkedIn','LinkGitHub','LinkClidsys',
-            'NavRoleGroups','NavRoles','NavAssignments','NavApplications','NavScopes','NavUserRights','NavCommands','NavMyCmdlets','NavVisualizer','NavAudit',
+            'NavRoleGroups','NavRoles','NavAssignments','NavApplications','NavScopes','NavUserRights','NavCommands','NavMyCmdlets','NavVisualizer','NavDrift','NavAudit',
             'Crumbs','ViewTitle','ViewDesc','SearchHost','SearchBox','SuggestPopup','SuggestList','ChipsHost','ChipsHostBorder',
             'BtnFilterRow','BtnWrap','BtnAutoFit','GridModifiers',
             'ItemCount','ToolbarTools','ToolbarPrimary',
@@ -2388,6 +2391,14 @@ $($script:DlgResourcesXaml)
         'UnScoped' = @{ Bg='#E3F2FD'; Fg='#0D47A1' }
         'Role'     = @{ Bg='#ECEFF1'; Fg='#37474F' }
     }
+    # Drift change kinds, reusing the palette families already in use elsewhere:
+    # green = added (same as Built-in), red = removed (same as Whole organization),
+    # amber = modified (same as Unknown role).
+    $BadgeChange = @{
+        'Added'    = @{ Bg='#DEF7E0'; Fg='#1B5E20' }
+        'Modified' = @{ Bg='#FFF8E1'; Fg='#8D6E00' }
+        'Removed'  = @{ Bg='#FDE7E9'; Fg='#A4262C' }
+    }
 
     $script:Views = @{
         RoleGroups = @{
@@ -2521,6 +2532,21 @@ $($script:DlgResourcesXaml)
                 @{ Header='Cmdlet';      Path='Cmdlet';     Width=220; MinWidth=140 }
                 @{ Header='Object';      Path='Object';     Width=220; MinWidth=140 }
                 @{ Header='Parameters';  Path='Parameters'; Width='*'; MinWidth=200 }
+            )
+        }
+        Drift = @{
+            Crumbs = 'RBAC ▸ Drift'
+            Title  = 'Drift'
+            Desc   = 'How this tenant''s RBAC differs from the Microsoft built-in reference shipped with the module.'
+            Chips  = @('all','added','modified','removed')
+            FrozenColumns = 1
+            Columns = @(
+                @{ Header='Category';  Path='Category'; Width=140; MinWidth=110 }
+                @{ Header='Name';      Path='Name';     Width=260; MinWidth=160 }
+                @{ Header='Change';    Path='Change';   Width=120; MinWidth=100; Kind='Badge'; BadgeMap=$BadgeChange }
+                @{ Header='Property';  Path='Property'; Width=180; MinWidth=120 }
+                @{ Header='Reference'; Path='Baseline'; Width='*'; MinWidth=160 }
+                @{ Header='Current';   Path='Current';  Width='*'; MinWidth=160 }
             )
         }
     }
@@ -2849,6 +2875,7 @@ $($script:DlgResourcesXaml)
             Commands    = 'ROLE'
             MyCmdlets   = 'CMDLET'
             Audit       = 'AUDIT EVENT'
+            Drift       = 'DRIFT'
         }
         $badgeText = $badgeMap[$script:CurrentView]
         if ($badgeText) {
@@ -4124,6 +4151,7 @@ $($script:DlgResourcesXaml)
             'Commands'    { 'Loading…' }
             'MyCmdlets'   { 'Loading session cmdlets…' }
             'Visualizer'  { 'Loading…' }
+            'Drift'       { 'Comparing against the built-in reference…' }
             default       { 'Loading…' }
         }
         Show-Loading -Message $loadingLabel
@@ -4239,6 +4267,25 @@ $($script:DlgResourcesXaml)
                 'Audit' {
                     Load-Audit -Days 7
                 }
+                'Drift' {
+                    Set-Status 'Comparing against the built-in reference…'
+                    # No -BaselinePath: compares the live tenant against the Microsoft
+                    # built-in reference shipped in Data/BuiltInBaseline.json. The compare
+                    # collects the current RBAC state, so it needs the live connection
+                    # (already guarded by Require-Connected above).
+                    $data = @(Compare-ExchangeRBACBaseline)
+                    $script:Cache.Drift = $data
+                    # Same route as Applications/Scopes: first paint through Apply-Filters.
+                    $UI.MainGrid.ItemsSource = $null
+                    Apply-Filters
+                    $UI.ItemCount.Text = "$(@($data).Count) items"
+                    if (@($data).Count -eq 0) {
+                        Set-Status 'No drift: the tenant matches the built-in reference.' 'ok'
+                    }
+                    else {
+                        Set-Status "$(@($data).Count) difference(s) against the built-in reference." 'warn'
+                    }
+                }
             }
         }
         catch {
@@ -4332,6 +4379,13 @@ $($script:DlgResourcesXaml)
                 # Audit chips drive the query window - handled at load time, not here.
                 return $true
             }
+            'Drift' {
+                switch ($Chip) {
+                    'added'    { return ($Row.Change -eq 'Added') }
+                    'modified' { return ($Row.Change -eq 'Modified') }
+                    'removed'  { return ($Row.Change -eq 'Removed') }
+                }
+            }
         }
         return $true
     }
@@ -4350,6 +4404,7 @@ $($script:DlgResourcesXaml)
             'Scopes'      { $src = $script:Cache.Scopes }
             'MyCmdlets'   { $src = $script:Cache.MyCmdlets }
             'Audit'       { $src = $script:Cache.Audit }
+            'Drift'       { $src = $script:Cache.Drift }
             'UserRights'  {
                 if (-not $q) { Set-Status 'Type a user (UPN or alias) and press Search.' 'info'; return }
                 Lookup-UserRights -User $q
@@ -4531,6 +4586,7 @@ $($script:DlgResourcesXaml)
             UserRights  = $UI.NavUserRights;  Commands    = $UI.NavCommands
             MyCmdlets   = $UI.NavMyCmdlets
             Visualizer  = $UI.NavVisualizer;  Audit       = $UI.NavAudit
+            Drift       = $UI.NavDrift
         }
         foreach ($k in $btnMap.Keys) { $btnMap[$k].IsChecked = ($k -eq $View) }
 
@@ -4653,6 +4709,10 @@ $($script:DlgResourcesXaml)
                 $null = $list.Add((New-ActionButton -Label '⟳ 7 days'   -Style 'ActionBtn' -Kind 'Tool' -OnClick { Load-Audit -Days 7 }))
                 $null = $list.Add((New-ActionButton -Label '⟳ 30 days'  -Style 'ActionBtn' -Kind 'Tool' -OnClick { Load-Audit -Days 30 }))
                 $null = $list.Add((New-ActionButton -Label '⟳ 90 days'  -Style 'ActionBtn' -Kind 'Tool' -OnClick { Load-Audit -Days 90 }))
+                $null = $list.Add((New-ActionButton -Label 'Export CSV' -Style 'ActionBtn' -Kind 'Tool' -OnClick { Export-CurrentView }))
+            }
+            'Drift' {
+                $null = $list.Add((New-ActionButton -Label '⟳  Refresh'  -Style 'ActionBtn' -Kind 'Tool' -OnClick { Reload-CurrentView }))
                 $null = $list.Add((New-ActionButton -Label 'Export CSV' -Style 'ActionBtn' -Kind 'Tool' -OnClick { Export-CurrentView }))
             }
         }
@@ -6822,7 +6882,7 @@ When the box is unchecked, the module passes -DisableWAM to Connect-ExchangeOnli
 
     # Make ToggleButton click-only-go-on (prevent uncheck of active)
     $navBtns = @($UI.NavRoleGroups,$UI.NavRoles,$UI.NavAssignments,$UI.NavApplications,$UI.NavScopes,
-                 $UI.NavUserRights,$UI.NavCommands,$UI.NavMyCmdlets,$UI.NavVisualizer,$UI.NavAudit)
+                 $UI.NavUserRights,$UI.NavCommands,$UI.NavMyCmdlets,$UI.NavVisualizer,$UI.NavDrift,$UI.NavAudit)
     foreach ($btn in $navBtns) {
         $btn.Add_PreviewMouseDown({
             param($s,$e)
@@ -6838,6 +6898,7 @@ When the box is unchecked, the module passes -DisableWAM to Connect-ExchangeOnli
     $UI.NavCommands.Add_Click({    Switch-View -View 'Commands' })
     $UI.NavMyCmdlets.Add_Click({   Switch-View -View 'MyCmdlets' })
     $UI.NavVisualizer.Add_Click({  Switch-View -View 'Visualizer' })
+    $UI.NavDrift.Add_Click({       Switch-View -View 'Drift' })
     $UI.NavAudit.Add_Click({
             [System.Windows.MessageBox]::Show(
                 'The Audit Log section is not available yet. It will be enabled in a future release.',
