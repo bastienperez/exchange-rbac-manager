@@ -182,6 +182,15 @@ function Get-RBACRoleAssignments {
                     RecipientWriteScope       = $writeScope
                     CustomRecipientReadScope  = $_.CustomRecipientReadScope
                     CustomRecipientWriteScope = $_.CustomRecipientWriteScope
+                    # Every scope field, so the drift report catches a change in
+                    # any of them (not only the friendly read/write labels).
+                    ExclusiveRecipientWriteScope     = $_.ExclusiveRecipientWriteScope
+                    CustomResourceScope              = $_.CustomResourceScope
+                    RecipientOrganizationalUnitScope = $_.RecipientOrganizationalUnitScope
+                    RecipientAdministrativeUnitScope = $_.RecipientAdministrativeUnitScope
+                    CustomConfigWriteScope           = $_.CustomConfigWriteScope
+                    ConfigWriteScope                 = $_.ConfigWriteScope
+                    ConfigReadScope                  = $_.ConfigReadScope
                     ReadScopeDetails          = $_.ReadScopeDetails
                     WriteScopeDetails         = $_.WriteScopeDetails
                 }
@@ -391,4 +400,200 @@ function Get-RBACSessionCmdlets {
         }
     }
     return @($rows)
+}
+function Get-RBACUserEffectiveRoles {
+    <#
+    .SYNOPSIS
+        Resolve a user's effective RBAC role assignments (direct and via role groups).
+    .DESCRIPTION
+        Walks the role assignments and keeps those that reach the user, either because
+        the assignee name matches the user or because the user is a member of an
+        assigned role group. Returns one row per effective role with the path (Via),
+        read scope and write scope. This is the CLI counterpart of the User Rights
+        section of the GUI.
+    .PARAMETER User
+        UPN or alias (or any fragment) to resolve.
+    .PARAMETER Assignments
+        Optional pre-collected output of Get-RBACRoleAssignments, to avoid re-querying
+        Exchange when the caller already has it.
+    .EXAMPLE
+        Get-RBACUserEffectiveRoles -User 'john@contoso.com'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$User,
+        [Parameter()]                   [object[]]$Assignments
+    )
+
+    if ((-not $Assignments) -or (@($Assignments).Count -eq 0)) {
+        $Assignments = @(Get-RBACRoleAssignments)
+    }
+
+    [System.Collections.Generic.List[PSCustomObject]]$matchesList = @()
+    foreach ($assignment in @($Assignments)) {
+        $hit = $false
+        $via = ''
+
+        $assigneeName = "$($assignment.RoleAssignee)"
+        if ($assigneeName -like "*$User*") {
+            $hit = $true
+            $via = 'Direct or named'
+        }
+
+        if ((-not $hit) -and ("$($assignment.RoleAssigneeType)" -eq 'RoleGroup')) {
+            try {
+                $group = Get-RoleGroup -Identity $assignment.RoleAssignee -ErrorAction SilentlyContinue
+                if (($group) -and ($group.Members | Where-Object { "$_" -like "*$User*" })) {
+                    $hit = $true
+                    $via = "via $($assignment.RoleAssignee)"
+                }
+            }
+            catch { }
+        }
+
+        if ($hit) {
+            $matchesList.Add([PSCustomObject][ordered]@{
+                    User       = $User
+                    Role       = $assignment.Role
+                    Via        = $via
+                    ReadScope  = $assignment.RecipientReadScope
+                    WriteScope = $assignment.RecipientWriteScope
+                })
+        }
+    }
+
+    return $matchesList
+}
+
+function Get-RBACCommandRoles {
+    <#
+    .SYNOPSIS
+        List the management roles that grant a given cmdlet.
+    .DESCRIPTION
+        Wraps Get-ManagementRole -Cmdlet and tags each returned role with an Origin
+        (Built-in vs Custom). CLI counterpart of the GUI's Command Lookup section.
+    .PARAMETER Cmdlet
+        The cmdlet to look up (e.g. 'Set-Mailbox').
+    .EXAMPLE
+        Get-RBACCommandRoles -Cmdlet 'Set-Mailbox'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Cmdlet
+    )
+
+    try {
+        $roles = @(Get-ManagementRole -Cmdlet $Cmdlet -ErrorAction Stop)
+    }
+    catch {
+        throw "Failed to look up roles granting '$Cmdlet': $($_.Exception.Message)"
+    }
+
+    [System.Collections.Generic.List[PSCustomObject]]$rows = @()
+    foreach ($role in $roles) {
+        $isBuiltIn = $role.IsRootRole -or $role.IsEndUserRole
+        $origin = if ($isBuiltIn) { 'Built-in' } else { 'Custom' }
+        $rows.Add([PSCustomObject][ordered]@{
+                Cmdlet      = $Cmdlet
+                RoleName    = $role.Name
+                RoleType    = $role.RoleType
+                Origin      = $origin
+                Description = $role.Description
+            })
+    }
+
+    return $rows
+}
+
+function Get-RBACAuditLog {
+    <#
+    .SYNOPSIS
+        Query the Exchange admin audit log for the last N days.
+    .DESCRIPTION
+        Wraps Search-AdminAuditLog and projects each entry to a flat row. CLI
+        counterpart of the GUI's Audit Log section.
+    .PARAMETER Days
+        Number of days back to query (default 7).
+    .EXAMPLE
+        Get-RBACAuditLog -Days 30
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()] [int]$Days = 7,
+        # Cap on the number of audit entries read. 'Unlimited' reads them all.
+        [Parameter()] [string]$ResultSize = 'Unlimited'
+    )
+
+    try {
+        $endDate = Get-Date
+        $startDate = $endDate.AddDays(-$Days)
+        $searchParams = @{
+            StartDate   = $startDate
+            EndDate     = $endDate
+            ResultSize  = $ResultSize
+            ErrorAction = 'Stop'
+        }
+        $raw = @(Search-AdminAuditLog @searchParams)
+    }
+    catch {
+        throw "Search-AdminAuditLog failed: $($_.Exception.Message)"
+    }
+    # Warn when a numeric cap was hit, so a truncated log is never read as complete.
+    if (($ResultSize -ne 'Unlimited') -and ($raw.Count -ge [int]$ResultSize)) {
+        Write-Host "[!] The audit log hit the ResultSize cap of $ResultSize entries: results may be truncated. Use -ResultSize Unlimited or a larger value." -ForegroundColor Yellow
+    }
+
+    [System.Collections.Generic.List[PSCustomObject]]$rows = @()
+    foreach ($entry in $raw) {
+        [System.Collections.Generic.List[string]]$paramParts = @()
+        foreach ($cmdletParameter in @($entry.CmdletParameters)) {
+            $paramParts.Add("$($cmdletParameter.Name)=$($cmdletParameter.Value)")
+        }
+        $parameters = ($paramParts -join '; ')
+
+        $runDate = $entry.RunDate
+        $timestamp = if ($runDate) { $runDate.ToString('yyyy-MM-dd HH:mm:ss') } else { '' }
+
+        $rows.Add([PSCustomObject][ordered]@{
+                Timestamp  = $timestamp
+                Caller     = $entry.Caller
+                Cmdlet     = $entry.CmdletName
+                Object     = $entry.ObjectModified
+                Parameters = $parameters
+                Succeeded  = $entry.Succeeded
+            })
+    }
+
+    return $rows
+}
+
+function Get-RBACRoleEntries {
+    <#
+    .SYNOPSIS
+        Return the cmdlet names a management role grants (its role entries).
+    .DESCRIPTION
+        Wraps Get-ManagementRoleEntry '<Role>\*' and returns the sorted, unique set of
+        cmdlet names. Used to capture the cmdlets of a role in the baseline.
+    .PARAMETER Role
+        The management role name.
+    .EXAMPLE
+        Get-RBACRoleEntries -Role 'Mail Recipients'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Role
+    )
+
+    # The role name is an Exchange identity: pass it as-is ('<Role>\*' selects
+    # this role's entries). PowerShell wildcard escaping does not apply here.
+    # Do not fail open: a read error must not look like a role with no cmdlets,
+    # which the drift report would show as every cmdlet removed. Fail loud.
+    try {
+        $entries = @(Get-ManagementRoleEntry -Identity "$Role\*" -ErrorAction Stop)
+    }
+    catch {
+        throw "Failed to read the role entries of '$Role': $($_.Exception.Message). The drift report will not compare it against an empty set."
+    }
+
+    return @($entries | ForEach-Object { "$($_.Name)" } | Sort-Object -Unique)
 }
