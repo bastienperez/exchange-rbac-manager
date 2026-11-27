@@ -329,6 +329,40 @@ function Compare-RBACState {
         }
     }
 
+    # ---------------- Applications (service-principal RBAC) ----------------
+    # A clean tenant has zero apps with Exchange RBAC, and the built-in reference
+    # carries none, so any current app assignment shows as Added. This surfaces
+    # "app for Exchange" grants without needing a captured tenant baseline.
+    if ($Category -contains 'Applications') {
+        $spFilter = { "$($_.RoleAssigneeType)" -match 'ServicePrincipal' }
+        $baseMap = Get-RBACByName (@($Baseline.Assignments) | Where-Object $spFilter)
+        $currMap = Get-RBACByName (@($Current.Assignments) | Where-Object $spFilter)
+
+        foreach ($name in $baseMap.Keys) {
+            if (-not $currMap.ContainsKey($name)) {
+                $differences.Add((New-RBACDiffRow 'Applications' $name 'Removed' '' 'Present' 'Absent'))
+            }
+        }
+        foreach ($name in $currMap.Keys) {
+            if (-not $baseMap.ContainsKey($name)) {
+                $differences.Add((New-RBACDiffRow 'Applications' $name 'Added' '' 'Absent' 'Present'))
+            }
+        }
+        foreach ($name in $baseMap.Keys) {
+            if ($currMap.ContainsKey($name)) {
+                $baseObj = $baseMap[$name]
+                $currObj = $currMap[$name]
+                foreach ($property in @('Role', 'RoleAssignee', 'Enabled')) {
+                    $baseValue = "$($baseObj.$property)"
+                    $currValue = "$($currObj.$property)"
+                    if (-not (Test-RBACValueEqual $baseValue $currValue)) {
+                        $differences.Add((New-RBACDiffRow 'Applications' $name 'Modified' $property $baseValue $currValue))
+                    }
+                }
+            }
+        }
+    }
+
     # ---------------- Scopes (existence + scalar properties) ----------------
     if ($Category -contains 'Scopes') {
         $baseMap = Get-RBACByName $Baseline.Scopes
