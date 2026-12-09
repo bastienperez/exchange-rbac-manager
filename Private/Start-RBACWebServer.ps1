@@ -597,14 +597,17 @@ function Start-RBACWebServer {
         if ($Demo -and (Get-Command -Name Enable-RBACDemoMode -ErrorAction SilentlyContinue)) {
             Enable-RBACDemoMode -ModuleRoot $moduleRoot
         }
-        $code = New-RBACWebBootstrapCode -Server $server
-        $launchUrl = "$($server.BaseUrl)?code=$code"
-        if ($InfoFile) {
+        $writeInfo = {
+            param([string]$Code, [string]$Url)
+            if (-not $InfoFile) { return }
             # The info file carries the one-time code, never the token.
-            $info = @{ port = $server.Port; code = $code; url = $launchUrl } | ConvertTo-Json -Compress
+            $info = @{ port = $server.Port; code = $Code; url = $Url } | ConvertTo-Json -Compress
             [System.IO.File]::WriteAllText($InfoFile, $info, [System.Text.UTF8Encoding]::new($false))
             if (-not $IsWindows) { try { & chmod 600 $InfoFile } catch { } }
         }
+        $code = New-RBACWebBootstrapCode -Server $server
+        $launchUrl = "$($server.BaseUrl)?code=$code"
+        & $writeInfo $code $launchUrl
         Write-Host "Exchange RBAC Manager web UI listening on $($server.BaseUrl)$(if ($Demo) { ' (demo mode)' })"
         Write-Host 'Press Ctrl+C here, or use Quit in the page, to stop. Press L here to open a new browser session.'
         if (-not $NoBrowser) { Open-RBACWebBrowser -Url $launchUrl }
@@ -618,8 +621,16 @@ function Start-RBACWebServer {
                 try { if ([Console]::KeyAvailable) { $key = [Console]::ReadKey($true) } } catch { }
                 if ($key -and "$($key.KeyChar)" -match '^[lL]$') {
                     $fresh = New-RBACWebBootstrapCode -Server $server
-                    Open-RBACWebBrowser -Url "$($server.BaseUrl)?code=$fresh"
-                    Write-Host 'Opened a new browser session (one-time link, valid 60 seconds).'
+                    $freshUrl = "$($server.BaseUrl)?code=$fresh"
+                    # With -NoBrowser the new link goes to the info file only (a driven browser reads it there).
+                    & $writeInfo $fresh $freshUrl
+                    if ($NoBrowser) {
+                        Write-Host 'New one-time link written (valid 60 seconds).'
+                    }
+                    else {
+                        Open-RBACWebBrowser -Url $freshUrl
+                        Write-Host 'Opened a new browser session (one-time link, valid 60 seconds).'
+                    }
                 }
             }
             if ($task.IsFaulted) { continue }

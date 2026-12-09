@@ -2,7 +2,7 @@
 // Subjects: Assignment (hub, Role, Assignee and Scope spokes, cmdlets, scope members),
 // User (roles in rings of 12), Role (cmdlets in rings of 16, "Used by" column).
 // Interaction: wheel zoom on the pointer (1.1, range 0.2 to 5), buttons (1.2), drag empty
-// space to pan, drag nodes, click a node for its details. Layouts: Blocks, Fan, Rings.
+// space to pan, drag nodes, click a node for its details. Layouts: By type, Concentric, Hierarchy.
 // Colours are SVG attributes, not inline styles, so the strict CSP holds and PNG export
 // keeps them.
 
@@ -19,7 +19,7 @@ const FAMILY = (type) => {
   if (/Group/i.test(t)) return { label: 'Groups', color: PALETTE.group };
   return { label: 'Other recipients', color: PALETTE.other };
 };
-const LAYOUTS = ['Blocks', 'Fan', 'Rings'];
+const LAYOUTS = ['By type', 'Concentric', 'Hierarchy'];
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 5;
 
@@ -53,7 +53,7 @@ function colorFor(node) {
       return PALETTE.group;
     }
     case 'scope': return PALETTE.device;
-    case 'cmdlet': return GROUP_COLORS[node.group] || PALETTE.other;
+    case 'cmdlet': case 'cmdgroup': return GROUP_COLORS[node.group] || PALETTE.other;
     case 'member': case 'bubble': return node.color || PALETTE.other;
     default: return PALETTE.other;
   }
@@ -83,6 +83,7 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
   let view = { x: 0, y: 0, k: 1 };
   let layout = 0;
   let members = null;     // { data, openType }
+  const openGroups = new Set(); // cmdlet kinds opened from their bubble
   let size = { w: 1000, h: 700 };
 
   function applyView() {
@@ -101,44 +102,6 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
     const subLen = n.sub ? short(n.sub, 40).length * 6.2 + 20 : 0;
     const w = Math.max(big ? 180 : 110, label.length * (big ? 7.6 : 6.6) + 28, subLen);
     return { w, h: big ? 58 : spoke ? 50 : (n.sub ? 40 : 30), label, big };
-  }
-
-  /** Place children around a parent. away: direction (radians) away from the hub. */
-  function place(parent, children, away, ringSize) {
-    const mode = LAYOUTS[layout];
-    const n = children.length;
-    if (!n) return;
-    if (mode === 'Blocks') {
-      const cw = Math.max(...children.map((c) => c.size.w)) + 14;
-      const ch = 40;
-      const cols = Math.max(1, Math.min(n, Math.round(Math.sqrt(n * 1.2))));
-      const rows = Math.ceil(n / cols);
-      const W = cols * cw, H = rows * ch;
-      // Grid centre pushed out along the away direction, clear of the parent box.
-      const ox = parent.x + Math.cos(away) * (W / 2 + parent.size.w / 2 + 40);
-      const oy = parent.y + Math.sin(away) * (H / 2 + parent.size.h / 2 + 40);
-      children.forEach((c, i) => {
-        c.x = ox + ((i % cols) - (cols - 1) / 2) * cw;
-        c.y = oy + (Math.floor(i / cols) - (rows - 1) / 2) * ch;
-      });
-      return;
-    }
-    const per = ringSize || (mode === 'Fan' ? 14 : 18);
-    children.forEach((c, i) => {
-      const ring = Math.floor(i / per);
-      const inRing = Math.min(per, n - ring * per);
-      const pos = i % per;
-      const radius = 150 + ring * 95;
-      let a;
-      if (mode === 'Fan') {
-        const spread = Math.min(Math.PI * 1.1, 0.3 * inRing);
-        a = away - spread / 2 + (inRing === 1 ? spread / 2 : (spread * pos) / (inRing - 1));
-      } else {
-        a = away + (2 * Math.PI * pos) / inRing + ring * 0.2;
-      }
-      c.x = parent.x + Math.cos(a) * radius;
-      c.y = parent.y + Math.sin(a) * radius * 0.82;
-    });
   }
 
   /** Push fan nodes off the hub and spokes, a few passes. */
@@ -163,28 +126,239 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
     }
   }
 
-  function layoutModel() {
-    const cx = 0, cy = 0;
-    const byType = (t) => [...nodes.values()].filter((n) => n.type === t);
-    const hub = nodes.get('hub');
-    hub.x = cx; hub.y = cy;
-    const fixed = new Set(['hub']);
-    if (model.kind === 'Assignment') {
-      const role = nodes.get('role'), asg = nodes.get('assignee'), scope = nodes.get('scope');
-      role.x = cx - 320; role.y = cy;
-      asg.x = cx + 320; asg.y = cy;
-      scope.x = cx; scope.y = cy + 200;
-      ['role', 'assignee', 'scope'].forEach((id) => fixed.add(id));
-      place(role, byType('cmdlet'), Math.PI);
-      place(scope, [...byType('member'), ...byType('bubble')], Math.PI / 2, 10);
-    } else if (model.kind === 'User') {
-      place(hub, byType('role'), -Math.PI / 2, 12);
-    } else {
-      place(hub, byType('cmdlet'), 0, 16);
-      const used = byType('usedby');
-      used.forEach((u, i) => { u.x = cx - 520; u.y = cy + (i - (used.length - 1) / 2) * 48; fixed.add(u.id); });
+  // Layouts after the Object Explorer of 365Boost. The hub sits in the middle.
+  //  By type:     one sector per kind of neighbour round the hub, a gap between two
+  //               kinds; what hangs off a neighbour (the cmdlets of the role, the
+  //               members of the scope) fans out further on the same bearing, in arcs.
+  //  Concentric:  one ring per step away from the hub.
+  //  Hierarchy:   the hub on top, one row per step away from it.
+  // Then the circle is stretched to the shape of the pane, and the view is fitted.
+  const FAMILY_ORDER = ['assignee', 'role', 'scope', 'usedby', 'member', 'bubble', 'cmdlet'];
+  const CMDLET_ORDER = Object.keys(GROUP_COLORS);
+
+  /** Neighbours by id, over the edges (both ways). */
+  function adjacency() {
+    const adj = new Map([...nodes.keys()].map((id) => [id, []]));
+    for (const e of edges) {
+      if (!adj.has(e.source) || !adj.has(e.target)) continue;
+      adj.get(e.source).push(e.target);
+      adj.get(e.target).push(e.source);
     }
-    relax(fixed);
+    return adj;
+  }
+
+  /** Breadth-first tree from the hub: children per node, depth per node. */
+  function tree(hubId) {
+    const adj = adjacency();
+    const children = new Map([...nodes.keys()].map((id) => [id, []]));
+    const depth = new Map([[hubId, 0]]);
+    let frontier = [hubId];
+    while (frontier.length) {
+      const next = [];
+      for (const id of frontier) {
+        for (const m of adj.get(id) || []) {
+          if (depth.has(m)) continue;
+          depth.set(m, depth.get(id) + 1);
+          children.get(id).push(m);
+          next.push(m);
+        }
+      }
+      frontier = next;
+    }
+    const familyKey = (n) => (n.type === 'cmdlet' ? `cmdlet:${n.group}` : n.type);
+    const rank = (n) => {
+      const i = FAMILY_ORDER.indexOf(n.type);
+      const g = n.type === 'cmdlet' ? CMDLET_ORDER.indexOf(n.group) : 0;
+      return (i < 0 ? FAMILY_ORDER.length : i) * 10 + (g < 0 ? 9 : g);
+    };
+    for (const list of children.values()) {
+      list.sort((a, b) => {
+        const na = nodes.get(a), nb = nodes.get(b);
+        return rank(na) - rank(nb) || String(na.label).localeCompare(String(nb.label));
+      });
+    }
+    return { children, depth, familyKey };
+  }
+
+  /** How many nodes hang below one, itself included. */
+  function weightOf(id, children) {
+    return 1 + (children.get(id) || []).reduce((s, c) => s + weightOf(c, children), 0);
+  }
+
+  /** Leaves in arcs between two bearings, from radius r0 outwards; a new arc when one is full. */
+  function packArcs(ids, a0, a1, r0) {
+    const list = ids.map((id) => nodes.get(id));
+    const slot = Math.max(...list.map((n) => n.size.w)) + 18;
+    const span = Math.max(0.05, a1 - a0);
+    let r = r0;
+    let i = 0;
+    while (i < list.length) {
+      const cap = Math.max(1, Math.floor((span * r) / slot));
+      const row = list.slice(i, i + cap);
+      // A short last arc is centred in the sector instead of starting at its edge.
+      const used = row.length === cap ? span : Math.min(span, (row.length * slot) / r);
+      const start = a0 + (span - used) / 2;
+      row.forEach((n, k) => {
+        const a = row.length === 1 ? (a0 + a1) / 2 : start + (used * (k + 0.5)) / row.length;
+        n.x = Math.cos(a) * r; n.y = Math.sin(a) * r;
+        n.angle = a; n.radius = r;
+      });
+      i += row.length;
+      r += 62;
+    }
+    return r;
+  }
+
+  /**
+   * Leaves round their own parent, on its bearing away from the hub: a half circle
+   * centred on the parent, arc after arc, each arc shifted by half a box so that no
+   * link from the parent runs through a box of the arc before it.
+   */
+  function fanAround(parent, ids, bearing) {
+    const list = ids.map((id) => nodes.get(id));
+    const slot = Math.max(...list.map((c) => c.size.w)) * 0.55 + 46;
+    const half = Math.PI / 2 + 0.25;
+    let r = parent.size.w / 2 + 120;
+    let i = 0;
+    let arc = 0;
+    while (i < list.length) {
+      const cap = Math.max(2, Math.floor((2 * half * r) / (slot * 1.9)));
+      const row = list.slice(i, i + cap);
+      const step = (2 * half) / Math.max(row.length, 2);
+      const shift = arc % 2 ? step / 2 : 0;
+      row.forEach((c, k) => {
+        const a = bearing - half + step * (k + 0.5) + shift - (row.length === 1 ? 0 : 0);
+        c.x = parent.x + Math.cos(a) * r;
+        c.y = parent.y + Math.sin(a) * r;
+        c.angle = a; c.radius = Math.hypot(c.x, c.y);
+      });
+      i += row.length;
+      r += 105;
+      arc++;
+    }
+  }
+
+  /** Place the subtree of one node inside a sector, the node on its middle bearing. */
+  function placeSector(id, a0, a1, r, t) {
+    const n = nodes.get(id);
+    const mid = (a0 + a1) / 2;
+    n.x = Math.cos(mid) * r; n.y = Math.sin(mid) * r;
+    n.angle = mid; n.radius = r;
+    const kids = t.children.get(id) || [];
+    if (!kids.length) return;
+    const out = r + Math.max(150, n.size.w * 0.6 + 90);
+    // The children fan out on the node's bearing, no wider than about 115 degrees:
+    // a wider fan wraps round the hub and its links run back across the graph.
+    const half = Math.min((a1 - a0) / 2, Math.max(0.45, 0.06 * kids.length), 1.0);
+    if (kids.every((c) => !(t.children.get(c) || []).length)) {
+      fanAround(n, kids, mid);
+      return;
+    }
+    splitSector(kids, mid - half, mid + half, out, t, 0);
+  }
+
+  /** Share a sector between siblings, in proportion to what hangs below each, a gap between two families. */
+  function splitSector(ids, a0, a1, r, t, gapRad) {
+    const fams = [];
+    for (const id of ids) {
+      const key = t.familyKey(nodes.get(id));
+      if (!fams.length || fams[fams.length - 1].key !== key) fams.push({ key, ids: [] });
+      fams[fams.length - 1].ids.push(id);
+    }
+    const gaps = gapRad * fams.length;
+    const avail = Math.max(0.1, a1 - a0 - gaps);
+    const weights = ids.map((id) => Math.sqrt(weightOf(id, t.children)));
+    const total = weights.reduce((s, w) => s + w, 0) || 1;
+    let a = a0 + gapRad / 2;
+    let k = 0;
+    for (const f of fams) {
+      // A family of leaves (the cmdlets of a role, round a role) goes in arcs.
+      if (f.ids.length > 3 && f.ids.every((c) => !(t.children.get(c) || []).length)) {
+        const span = f.ids.reduce((s, _, j) => s + (weights[k + j] / total) * avail, 0);
+        packArcs(f.ids, a, a + span, r);
+        a += span; k += f.ids.length;
+      } else {
+        for (const id of f.ids) {
+          const span = (weights[k] / total) * avail;
+          placeSector(id, a, a + span, r, t);
+          a += span; k++;
+        }
+      }
+      a += gapRad;
+    }
+  }
+
+  function layoutByType(hub, t) {
+    const ring = t.children.get(hub.id) || [];
+    // The first ring needs room for one box per neighbour.
+    const slots = ring.reduce((s, id) => s + nodes.get(id).size.w + 40, 0);
+    const r0 = Math.max(240, slots / (2 * Math.PI));
+    splitSector(ring, -Math.PI / 2 - Math.PI / 6, (3 * Math.PI) / 2 - Math.PI / 6, r0, t, ring.length > 1 ? 0.18 : 0);
+  }
+
+  function layoutConcentric(hub, t) {
+    const levels = [];
+    for (const [id, d] of t.depth) if (d > 0) (levels[d] = levels[d] || []).push(id);
+    let r = 0;
+    for (let d = 1; d < levels.length; d++) {
+      const ids = (levels[d] || []).sort((a, b) => String(t.familyKey(nodes.get(a))).localeCompare(String(t.familyKey(nodes.get(b)))));
+      if (!ids.length) continue;
+      const need = ids.reduce((s, id) => s + nodes.get(id).size.w + 24, 0) / (2 * Math.PI);
+      r = Math.max(r + 170, Math.min(need, r + 170 + 900));
+      // More than one circle fits: split into rings of the room each one has.
+      r = packArcs(ids, -Math.PI / 2, (3 * Math.PI) / 2, r) - 62;
+    }
+  }
+
+  function layoutHierarchy(hub, t) {
+    const levels = [];
+    for (const [id, d] of t.depth) (levels[d] = levels[d] || []).push(id);
+    let y = 0;
+    for (let d = 0; d < levels.length; d++) {
+      const ids = levels[d] || [];
+      const perRow = d === 0 ? 1 : 8;
+      for (let i = 0; i < ids.length; i += perRow) {
+        const row = ids.slice(i, i + perRow).map((id) => nodes.get(id));
+        const w = Math.max(...row.map((n) => n.size.w)) + 24;
+        row.forEach((n, k) => { n.x = (k - (row.length - 1) / 2) * w; n.y = y; });
+        y += 64;
+      }
+      y += 60;
+    }
+  }
+
+  function layoutModel() {
+    const hub = nodes.get('hub');
+    hub.x = 0; hub.y = 0;
+    const t = tree('hub');
+    const mode = LAYOUTS[layout];
+    if (mode === 'Hierarchy') layoutHierarchy(hub, t);
+    else if (mode === 'Concentric') layoutConcentric(hub, t);
+    else layoutByType(hub, t);
+    // Nothing linked to the hub: a row underneath.
+    let spare = 0;
+    for (const n of nodes.values()) if (n !== hub && !t.depth.has(n.id)) { n.x = -400 + (spare % 5) * 200; n.y = 900 + Math.floor(spare / 5) * 64; spare++; }
+    // A leaf shared by several nodes (one scope used by two roles) sits between them,
+    // a step further from the hub, not under the first one only.
+    if (mode !== 'Hierarchy') {
+      const parents = new Map();
+      for (const e of edges) if (e.source !== 'hub') { if (!parents.has(e.target)) parents.set(e.target, []); parents.get(e.target).push(nodes.get(e.source)); }
+      for (const [id, ps] of parents) {
+        const n = nodes.get(id);
+        if (ps.length < 2 || !n || (t.children.get(id) || []).length) continue;
+        const mx = ps.reduce((s, p) => s + p.x, 0) / ps.length;
+        const my = ps.reduce((s, p) => s + p.y, 0) / ps.length;
+        const d = Math.hypot(mx, my) || 1;
+        n.x = mx + (mx / d) * 200; n.y = my + (my / d) * 200;
+      }
+    }
+    if (mode !== 'Hierarchy') {
+      // The circle drawn as an ellipse of the pane's own shape, so it fits at a zoom that reads.
+      measure();
+      const k = Math.min(1.5, Math.max(1, Math.pow(size.w / size.h, 0.4)));
+      for (const n of nodes.values()) { n.x *= k; n.y /= k; }
+    }
+    relax(new Set(['hub']));
   }
 
   function edgePath(e) {
@@ -226,6 +400,7 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
     }
     if (n.tooltip) svg('title', {}, g).textContent = n.tooltip;
     if (n.type === 'scope' && model.meta.customWriteScope) addPlus(g, w / 2, 0, () => host.dispatchEvent(new CustomEvent('viz-toggle-members')), members ? 'Hide scope members' : 'Show scope members', members ? '−' : '+');
+    if (n.type === 'cmdgroup') addPlus(g, w / 2, 0, () => { if (openGroups.has(n.group)) openGroups.delete(n.group); else openGroups.add(n.group); rebuild(false); }, openGroups.has(n.group) ? 'Hide these cmdlets' : 'Show these cmdlets', openGroups.has(n.group) ? '−' : '+');
     if (n.type === 'bubble') addPlus(g, w / 2, 0, () => { members.openType = members.openType === n.memberType ? null : n.memberType; rebuild(true); }, 'Show these recipients', members && members.openType === n.memberType ? '−' : '+');
     n.el = g;
     g.setAttribute('transform', `translate(${n.x} ${n.y})`);
@@ -364,12 +539,35 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
     edges = [];
     if (!model) return;
     const extra = memberNodes();
-    for (const n of [...model.nodes, ...extra.list]) {
+    // Many cmdlets: one bubble per kind (Read, Modify...) instead, opened with its +,
+    // as the Object Explorer of 365Boost groups the objects of one type.
+    let baseNodes = model.nodes;
+    let baseEdges = model.edges;
+    const cmdlets = model.nodes.filter((n) => n.type === 'cmdlet');
+    if (cmdlets.length > 8) {
+      const groups = new Map();
+      for (const c of cmdlets) { const g = c.group || 'Other'; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(c); }
+      const owner = new Map(model.edges.filter((e) => e.kind === 'cmdlet').map((e) => [e.target, e.source]));
+      const parentOf = (c) => owner.get(c.id) || (model.kind === 'Assignment' ? 'role' : 'hub');
+      const keep = new Set();
+      baseNodes = model.nodes.filter((n) => n.type !== 'cmdlet');
+      baseEdges = model.edges.filter((e) => e.kind !== 'cmdlet');
+      for (const [g, list] of groups) {
+        const id = `cg-${g}`;
+        const open = openGroups.has(g);
+        baseNodes.push({ id, type: 'cmdgroup', group: g, label: `${g} (${list.length})`, sub: 'CMDLETS', badge: 'CMDLETS', tooltip: `${list.length} ${g.toLowerCase()} cmdlets`, rows: [{ key: 'Kind', value: g }, { key: 'Cmdlets', value: list.map((c) => c.label).join(', ') }] });
+        baseEdges.push({ source: parentOf(list[0]), target: id, kind: 'cmdlet', group: g });
+        if (open) for (const c of list) { keep.add(c.id); baseNodes.push(c); baseEdges.push({ source: id, target: c.id, kind: 'cmdlet', group: g }); }
+      }
+    }
+    for (const n of [...baseNodes, ...extra.list]) {
       const copy = { ...n };
       nodes.set(copy.id, copy);
       copy.size = nodeSize(copy);
     }
-    edges = [...model.edges, ...extra.links].map((e) => ({ ...e }));
+    // One line per pair: the model can carry a link both ways.
+    const seen = new Set();
+    edges = [...baseEdges, ...extra.links].filter((e) => { const k = [e.source, e.target].sort().join('|'); if (seen.has(k)) return false; seen.add(k); return true; }).map((e) => ({ ...e }));
     layoutModel();
     nodeLayer.replaceChildren();
     drawEdges();
@@ -390,7 +588,7 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
       legend.append(item);
     };
     const counts = {};
-    for (const n of nodes.values()) if (n.type === 'cmdlet') counts[n.group] = (counts[n.group] || 0) + 1;
+    for (const n of model.nodes) if (n.type === 'cmdlet') counts[n.group] = (counts[n.group] || 0) + 1;
     for (const g of Object.keys(GROUP_COLORS)) if (counts[g]) add(GROUP_COLORS[g], `${g} (${counts[g]})`);
     if (members && model.kind === 'Assignment') {
       const fams = new Map();
@@ -421,6 +619,7 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
     render(m) {
       model = m;
       members = null;
+      openGroups.clear();
       empty.hidden = true;
       rebuild(false);
     },
@@ -441,7 +640,7 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
     /** Shift the drawing sideways, for example when the inspector covers the right side. */
     panBy(dx) { view.x += dx; applyView(); },
     center() { if (model) fit(); },
-    cycleLayout() { layout = (layout + 1) % LAYOUTS.length; if (model) rebuild(true); return LAYOUTS[layout]; },
+    cycleLayout() { layout = (layout + 1) % LAYOUTS.length; if (model) rebuild(false); return LAYOUTS[layout]; },
     layoutName: () => LAYOUTS[layout],
     resize() { if (model) fit(); },
 

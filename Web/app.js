@@ -9,7 +9,7 @@ import { showPreview, confirmBox, infoBox, openModal } from './components/modal.
 import { download, downloadCsv } from './components/export.js';
 import * as forms from './components/forms.js';
 import { createVisualizer } from './visualizer.js';
-import { VIEWS, NAV_GROUPS, VIZ_PICK_COLUMNS } from './views.js';
+import { VIEWS, NAV_GROUPS, VIZ_PICK_COLUMNS, scopeTypeLabel, assigneeName, assigneeTypeLabel, isDelegating, writeScopeOf, hasCustomScope } from './views.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -64,7 +64,11 @@ function renderConnection() {
   const c = state.conn;
   $('session').classList.toggle('on', Boolean(c.connected));
   $('conn-org').textContent = c.connected ? (c.organization || c.tenant || 'Exchange Online') : 'Not connected';
-  $('conn-tenant').textContent = c.connected ? (c.account || (c.organization ? '' : c.tenant) || '') : 'Connect to read the RBAC data.';
+  const org = $('conn-org').textContent;
+  const sub = c.connected ? (c.account || (c.organization ? '' : c.tenant) || '') : 'Connect to read the RBAC data.';
+  // Shown once: the second line repeats nothing when the account is also the heading.
+  $('conn-tenant').textContent = sub === org ? '' : sub;
+  $('conn-tenant').hidden = !$('conn-tenant').textContent;
   $('conn-state').classList.toggle('off', !c.connected);
   $('conn-demo').hidden = !c.demo;
   $('btn-connect').hidden = Boolean(c.connected);
@@ -156,7 +160,8 @@ function switchView(key, opts = {}) {
   search.placeholder = v.placeholder || 'Search (/)';
   if (!isViz) {
     table.setColumns(v.columns);
-    table.setRowClass(v.custom ? (r) => (v.custom(r) ? 'is-custom' : '') : null);
+    table.setRowClass(v.custom ? (r) => (v.custom(r) ? 'is-custom' : v.synced && v.synced(r) ? 'is-synced' : '') : null);
+    table.setRowTags(v.tags || null);
   }
   renderReadAt();
   renderChips();
@@ -185,12 +190,22 @@ function renderChips() {
   if (!v.chips) return;
   if (!state.chip[view]) state.chip[view] = v.chips[0][0];
   const rows = state.data[view];
+  // Unassigned needs the assignments: fetch them once in the background so the tab gets its count.
+  if (view === 'Roles' && rows && !state.cache.assignments && state.conn.connected && !state.loadingAssignments) {
+    state.loadingAssignments = true;
+    LOADERS.Assignments()
+      .then(() => { if (state.view === 'Roles') renderChips(); })
+      .catch(() => { })
+      .finally(() => { state.loadingAssignments = false; });
+  }
   const ctx = chipContext();
   for (const [key, label] of v.chips) {
     const on = state.chip[view] === key;
     let n = '';
     if (rows && v.chipReloads) n = on ? rows.length : '';
     else if (rows && !(key === 'unassigned' && !state.cache.assignments)) n = v.chipMatch ? rows.filter((r) => v.chipMatch(r, key, ctx)).length : rows.length;
+    // A tab that can only be empty (Disabled with nothing disabled) is noise: hide it unless selected.
+    if (n === 0 && !on && (v.chipHideEmpty || []).includes(key)) continue;
     const b = el('button', { type: 'button', role: 'tab', class: 'tab', 'aria-selected': String(on), 'data-chip': key }, label, n === '' ? null : el('span', { class: 'tnum', text: String(n) }));
     b.addEventListener('click', async () => {
       state.chip[view] = key;
@@ -243,8 +258,10 @@ async function loadView(force) {
   if (key === 'Visualizer') return;
   if (v.lookup) { applyFilters(); return; }
   if (!state.conn.connected) {
-    state.data[key] = [];
-    applyFilters();
+    // Show an empty table but cache nothing: an empty list kept here would stick after Connect.
+    delete state.data[key];
+    table.setRows([]);
+    updateCount();
     status.set('warn', 'Not connected. Connect to Exchange Online to load data.');
     return;
   }
@@ -286,6 +303,7 @@ async function applyFilters() {
     if (v.chipMatch && !v.chipReloads && !v.chipMatch(r, chip, ctx)) return false;
     return true;
   });
+  if (v.order) out.sort(v.order);
   table.setRows(out);
   updateCount();
 }
@@ -449,17 +467,20 @@ function rowButtons(row) {
       break;
     case 'Assignments':
       vizLink(() => openViz('Assignment', row.Name)); auditLink(row.Name);
+      if (row.RoleAssigneeType === 'ServicePrincipal') links.push({ label: 'All roles of this app', icon: 'diagram-project', onClick: () => openViz('Application', row.RoleAssignee) });
       edit(() => editAssignment(row));
       del('role assignment', '/api/assignments', ['Assignments', 'assignments']);
       break;
     case 'Scopes':
+      // Members sits with the read-only links so every button fits on one line.
+      links.push({ label: 'Members', icon: 'users-viewfinder', onClick: () => previewScope(row.Name) });
       vizLink(() => visualizeRelated('Scope', row.Name)); auditLink(row.Name);
       edit(() => editScope(row));
-      actions.push({ label: 'Preview members', icon: 'users-viewfinder', onClick: () => previewScope(row.Name) });
       del('scope', '/api/scopes', ['Scopes']);
       break;
     case 'Applications':
       if (row.Name) vizLink(() => openViz('Assignment', row.Name));
+      if (row.AppName || row.Application) links.push({ label: 'All roles of this app', icon: 'diagram-project', onClick: () => openViz('Application', row.AppName || row.Application) });
       break;
     case 'UserRights':
       if (row.Assignment) vizLink(() => openViz('Assignment', row.Assignment));
@@ -480,7 +501,7 @@ function rowPill(row) {
   if (v.custom) return v.custom(row) ? { text: 'Custom', accent: true } : { text: row.Origin || 'Built-in' };
   if (row.Change) return { text: row.Change, accent: row.Change !== 'Added' };
   if (row.Enabled === false) return { text: 'Disabled' };
-  return { text: v.kind, kind: true };
+  return null; // the title already says what it is
 }
 
 function rowSub(row) {
@@ -489,9 +510,9 @@ function rowSub(row) {
   switch (state.view) {
     case 'RoleGroups': return `Role group.${d}`;
     case 'Roles': return `${row.Origin === 'Custom' ? 'Custom role' : 'Role'}${row.Parent ? `, parent ${row.Parent}` : ''}.${d}`;
-    case 'Assignments': return `${row.Role} assigned to ${row.RoleAssignee}${row.RoleAssigneeType ? ` (${row.RoleAssigneeType})` : ''}.`;
-    case 'Applications': return `${row.Role}, ${String(row.Reach || '').toLowerCase()}.`;
-    case 'Scopes': return `${row.ScopeRestrictionType || 'Scope'}.${d}`;
+    case 'Assignments': return `${row.Role} assigned to ${assigneeName(row)}${row.RoleAssigneeType ? ` (${assigneeTypeLabel(row.RoleAssigneeType).toLowerCase()})` : ''}${isDelegating(row) ? '. Delegating: lets the assignee grant this role, not use it' : ''}.`;
+    case 'Applications': return `${row.Role} for ${row.AppName || row.Application}, ${row.Reach === 'Scoped' ? `limited to ${row.ScopeName || row.Scope}` : 'on the whole organization'}.`;
+    case 'Scopes': return `${scopeTypeLabel(row.ScopeRestrictionType)} scope${scopeIsTrue(row.Exclusive) ? ', exclusive' : ''}${row.UsedBy === undefined ? '' : `, used by ${row.UsedBy} assignment${row.UsedBy === 1 ? '' : 's'}`}.${d}`;
     case 'UserRights': return `${row.Role} for ${row.User}, granted via ${row.Via}.`;
     case 'Commands': return `Grants ${state.lookup.Commands || 'the cmdlet'}.${d}`;
     default: return d.trim() || v.desc;
@@ -502,9 +523,9 @@ function rowChips(row) {
   switch (state.view) {
     case 'RoleGroups': return [{ label: 'Members', value: row.MemberCount ?? 0 }, { label: 'Roles', value: row.RoleCount ?? 0 }];
     case 'Roles': return [{ label: 'Type', value: row.RoleType }];
-    case 'Assignments': return [{ label: 'Role', value: row.Role }, { label: 'Write scope', value: row.RecipientWriteScope }];
-    case 'Applications': return [{ label: 'Applies to', value: row.Reach }, { label: 'Role type', value: row.RoleOrigin }];
-    case 'Scopes': return [{ label: 'Type', value: row.ScopeRestrictionType }];
+    case 'Assignments': return []; // the Where block already gives both scopes
+    case 'Applications': return [];
+    case 'Scopes': return [];
     case 'UserRights': return [{ label: 'Write scope', value: row.WriteScope }];
     default: return [];
   }
@@ -518,9 +539,11 @@ async function showRowDetails(row) {
   const hidden = new Set(['Name', 'Members', 'Roles', 'MemberCount', 'RoleCount', 'Origin']);
   const rows = Object.entries(row).filter(([k]) => !k.startsWith('_') && !(view === 'RoleGroups' && hidden.has(k))).map(([k, val]) => ({ key: header[k] || k, value: val }));
   const { actions, links } = rowButtons(row);
+  const grouped = view === 'Assignments' ? assignmentGroups(row) : view === 'Applications' ? applicationGroups(row) : view === 'Scopes' ? scopeGroups(row) : null;
   details.show({
     pill: rowPill(row), title: rowTitle(row), sub: rowSub(row), chips: rowChips(row),
-    command: v.command ? v.command(row) : '', actions, links, rows, pos: table.position()
+    command: v.command ? v.command(row) : '', actions, links,
+    rows: grouped ? [] : rows, groups: grouped || [], pos: table.position()
   });
   setDrawerOpen(true);
   try {
@@ -534,11 +557,86 @@ async function showRowDetails(row) {
     } else if (view === 'Scopes') {
       const used = await api.get('/api/related', { kind: 'Scope', name: row.Name });
       if (details.isOpen() && state.view === view) {
-        details.setChip('Used by', `${used.length} assignment${used.length === 1 ? '' : 's'}`);
         details.addSection(`Used by (${used.length} assignments)`, used.map((a) => ({ text: a.Name, note: `${a.Usage}, ${a.Role}`, nav: { view: 'Assignments', name: a.Name } })), true);
       }
     }
   } catch (e) { reportError('Could not read details', e); }
+}
+
+/** An assignment's fields as Who / What / Where, readable labels, empty fields left out. */
+function assignmentGroups(row) {
+  const yes = (b) => (b === false || b === 'False' ? 'No' : 'Yes');
+  const strip = (s) => String(s || '').replace(/^Custom: /, '').replace(/ \(Filter: .*\)$/, '');
+  const filterOf = (s) => (String(s || '').match(/ \(Filter: (.*)\)$/) || [])[1] || '';
+  const isApp = row.RoleAssigneeType === 'ServicePrincipal';
+  const notDefault = (s) => (s && s !== 'OrganizationConfig' ? s : ''); // the default says nothing
+  return [
+    { heading: 'Who', rows: [
+      { key: isApp ? 'Application' : 'Assignee', value: assigneeName(row) },
+      { key: 'App object id', value: isApp && row.AssigneeDisplayName ? row.RoleAssignee : '' },
+      { key: 'Type', value: isApp ? '' : assigneeTypeLabel(row.RoleAssigneeType) }
+    ] },
+    { heading: 'What', rows: [
+      { key: 'Role', value: row.Role },
+      { key: 'Delegating', value: isDelegating(row) ? 'Yes, grants the role to others' : '' },
+      { key: 'Enabled', value: yes(row.Enabled) },
+      { key: 'Created', value: row.WhenCreated ? text(row.WhenCreated, 'date') : '' }
+    ] },
+    { heading: 'Where', rows: [
+      { key: 'Write scope', value: writeScopeOf(row) },
+      { key: 'Write filter', value: filterOf(row.RecipientWriteScope) },
+      { key: 'Scope type', value: hasCustomScope(row) ? strip(row.RecipientWriteScope).replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^(\w)(.*)/, (m, a, b) => a + b.toLowerCase()) : '' },
+      { key: 'Exclusive scope', value: row.ExclusiveRecipientWriteScope },
+      { key: 'Administrative unit', value: row.RecipientAdministrativeUnitScope },
+      { key: 'Organizational unit', value: row.RecipientOrganizationalUnitScope },
+      { key: 'Read scope', value: strip(row.RecipientReadScope) },
+      { key: 'Read filter', value: filterOf(row.RecipientReadScope) },
+      { key: 'Config write', value: notDefault(row.CustomConfigWriteScope || row.ConfigWriteScope) },
+      { key: 'Config read', value: notDefault(row.ConfigReadScope) }
+    ] }
+  ];
+}
+
+const scopeIsTrue = (v) => v === true || v === 'True' || v === 'true';
+
+/** A scope: its filter once, in monospace, then only the fields that are set. */
+function scopeGroups(row) {
+  const filter = row.RecipientFilter || row.FilterSummary;
+  return [
+    { heading: 'Filter', rows: [
+      { key: 'Recipients', mono: true, value: filter },
+      { key: 'Root OU', value: row.RecipientRoot },
+      { key: 'Databases', mono: true, value: row.DatabaseRestrictionFilter },
+      { key: 'Servers', mono: true, value: row.ServerRestrictionFilter }
+    ] },
+    { heading: 'Settings', rows: [
+      { key: 'Type', value: scopeTypeLabel(row.ScopeRestrictionType) },
+      { key: 'Exclusive', value: scopeIsTrue(row.Exclusive) ? 'Yes, overrides regular scopes' : 'No' },
+      { key: 'Default', value: scopeIsTrue(row.Default) ? 'Yes' : '' },
+      { key: 'Origin', value: row.Origin }
+    ] }
+  ];
+}
+
+/** An application assignment as Who / What / Where. */
+function applicationGroups(row) {
+  return [
+    { heading: 'Who', rows: [
+      { key: 'Application', value: row.AppName || row.Application },
+      { key: 'App object id', value: row.AppName ? row.Application : '' }
+    ] },
+    { heading: 'What', rows: [
+      { key: 'Role', value: row.Role },
+      { key: 'Role type', value: row.RoleOrigin },
+      { key: 'Enabled', value: row.Enabled === false || row.Enabled === 'False' ? 'No' : 'Yes' },
+      { key: 'Created', value: row.Created ? text(row.Created, 'date') : '' }
+    ] },
+    { heading: 'Where', rows: [
+      { key: 'Scope', value: row.ScopeName || row.Scope },
+      { key: 'Scope type', value: row.Reach === 'Scoped' && row.ScopeName && row.Scope !== row.ScopeName ? String(row.Scope).replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^(\w)(.*)/, (m, a, b) => a + b.toLowerCase()) : '' },
+      { key: 'Applies to', value: row.Reach }
+    ] }
+  ];
 }
 
 /** Cmdlets of a role, grouped by verb group, in monospace. */
@@ -807,6 +905,7 @@ async function drawViz() {
     $('view-desc').textContent = kind === 'Assignment'
       ? 'One assignment in the centre, three spokes out: Role, Assignee, Scope.'
       : kind === 'User' ? 'Every role the account holds, with how it is granted and where it applies.'
+        : kind === 'Application' ? 'Every role the application holds, each with the scope it is limited to.'
         : 'Every cmdlet the role grants, grouped by verb, and the assignments that use it.';
     renderTools();
     status.set('ok', `${kind} ${name}: ${model.nodes.length} node(s).`);
@@ -818,7 +917,7 @@ async function drawViz() {
 
 function renderVizTools(tools) {
   const isAssign = state.viz && state.viz.kind === 'Assignment';
-  const layout = button(`Layout: ${viz ? viz.layoutName() : 'Blocks'}`, () => { layout.lastChild.textContent = `Layout: ${viz.cycleLayout()}`; }, null, 'Change the layout', 'shapes');
+  const layout = button(`Layout: ${viz ? viz.layoutName() : 'By type'}`, () => { layout.lastChild.textContent = `Layout: ${viz.cycleLayout()}`; }, null, 'Change the layout', 'shapes');
   tools.append(
     button('Assignment', pickVizAssignment, null, 'Pick an assignment', 'link'),
     button('User', pickVizUser, null, 'Pick a user', 'user'),
@@ -997,6 +1096,11 @@ function wire() {
     } else if ((e.key === 'r' || e.key === 'R') && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       refreshView();
+    } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !typing && details.isOpen() && !e.altKey &&
+               !document.activeElement.closest('.grid, nav, .menu')) {
+      // With the drawer open, arrows browse rows wherever the focus is (the table handles its own).
+      e.preventDefault();
+      table.step(e.key === 'ArrowDown' ? 1 : -1);
     } else if (e.key === 'Escape' && !typing) {
       if (document.querySelector('.menu:not([hidden])')) closeMenus();
       else if (details.isOpen()) details.hide();

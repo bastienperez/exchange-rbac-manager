@@ -216,6 +216,21 @@ function Get-RBACRoleAssignments {
         $roleAssignments = $rawRoleAssignments | Group-Object -Property Name | ForEach-Object { $_.Group[0] }
 
         if ($roleAssignments) {
+            # An application is assigned by its service principal id: resolve the display name
+            # once (Get-ServicePrincipal is the Exchange cmdlet, absent in older sessions and the demo).
+            $appNames = @{}
+            if (@($roleAssignments | Where-Object { "$($_.RoleAssigneeType)" -match 'ServicePrincipal' }).Count) {
+                try {
+                    foreach ($sp in @(Get-ServicePrincipal -ErrorAction Stop)) {
+                        foreach ($id in @($sp.ObjectId, $sp.AppId, $sp.Identity, $sp.Name)) {
+                            if ($id -and $sp.DisplayName) { $appNames["$id"] = "$($sp.DisplayName)" }
+                        }
+                    }
+                }
+                catch { Write-Warning "Application names not resolved, Get-ServicePrincipal failed: $($_.Exception.Message)" }
+                Write-Verbose "Application names resolved: $($appNames.Count) keys."
+            }
+
             # Prepare data for display
             $displayData = $roleAssignments | ForEach-Object {
                 # Format read scope with details if available
@@ -241,6 +256,8 @@ function Get-RBACRoleAssignments {
                     Role                      = $_.Role
                     RoleAssignee              = $_.RoleAssigneeName
                     RoleAssigneeType          = $_.RoleAssigneeType
+                    # Display name of an application assignee; empty for every other type.
+                    AssigneeDisplayName       = $appNames["$($_.RoleAssigneeName)"]
                     Enabled                   = $_.Enabled
                     WhenCreated               = $_.WhenCreated
                     RecipientReadScope        = $readScope
@@ -321,9 +338,17 @@ function Get-RBACApplicationAssignments {
             default    { 'Unknown role' }
         }
 
+        # The named scope that limits the app (the write scope label is only its type).
+        $scopeName = @($assignment.CustomRecipientWriteScope, $assignment.CustomResourceScope, $assignment.ExclusiveRecipientWriteScope,
+            $assignment.RecipientAdministrativeUnitScope, $assignment.RecipientOrganizationalUnitScope) | Where-Object { $_ } | Select-Object -First 1
+        $scopeLabel = 'Organization'
+        if ($scopeName) { $scopeLabel = "$scopeName" }
+        elseif ($scoped) { $scopeLabel = ($scopeText -replace '^Custom: ') -replace ' \(Filter: .*\)$' }
         $rows.Add([PSCustomObject]@{
                 Name        = $assignment.Name
                 Application = $assignment.RoleAssignee
+                AppName     = $assignment.AssigneeDisplayName
+                ScopeName   = $scopeLabel
                 Role        = $assignment.Role
                 Reach       = if ($scoped) { 'Scoped' } else { 'Whole organization' }
                 Scope       = $scopeText
@@ -494,26 +519,44 @@ function Get-RBACUserEffectiveRoles {
         $Assignments = @(Get-RBACRoleAssignments)
     }
 
+    # Role group members and assignees are stored by object name (often not the UPN):
+    # resolve every name the user is known by, then compare whole names.
+    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$names.Add($User)
+    try {
+        $u = Get-User -Identity $User -ErrorAction Stop | Select-Object -First 1
+        foreach ($v in @($u.Name, $u.DisplayName, $u.UserPrincipalName, $u.WindowsEmailAddress, $u.Identity, $u.Guid, $u.ExternalDirectoryObjectId)) {
+            if ("$v") { [void]$names.Add("$v") }
+        }
+    }
+    catch { Write-Verbose "Get-User '$User': $($_.Exception.Message)" }
+    $isUser = { param($n) $n = "$n"; $names.Contains($n) -or ($n -like "*$User*") }
+
+    $groupHit = @{}
     [System.Collections.Generic.List[PSCustomObject]]$matchesList = @()
     foreach ($assignment in @($Assignments)) {
         $hit = $false
         $via = ''
 
-        $assigneeName = "$($assignment.RoleAssignee)"
-        if ($assigneeName -like "*$User*") {
+        if (& $isUser $assignment.RoleAssignee) {
             $hit = $true
-            $via = 'Direct or named'
+            $via = 'Direct'
         }
 
         if ((-not $hit) -and ("$($assignment.RoleAssigneeType)" -eq 'RoleGroup')) {
-            try {
-                $group = Get-RoleGroup -Identity $assignment.RoleAssignee -ErrorAction SilentlyContinue
-                if (($group) -and ($group.Members | Where-Object { "$_" -like "*$User*" })) {
-                    $hit = $true
-                    $via = "via $($assignment.RoleAssignee)"
+            $gName = "$($assignment.RoleAssignee)"
+            if (-not $groupHit.ContainsKey($gName)) {
+                $groupHit[$gName] = $false
+                try {
+                    $group = Get-RoleGroup -Identity $gName -ErrorAction Stop
+                    $groupHit[$gName] = [bool]@($group.Members | Where-Object { & $isUser $_ }).Count
                 }
+                catch { Write-Verbose "Get-RoleGroup '$gName': $($_.Exception.Message)" }
             }
-            catch { }
+            if ($groupHit[$gName]) {
+                $hit = $true
+                $via = "Role group $gName"
+            }
         }
 
         if ($hit) {

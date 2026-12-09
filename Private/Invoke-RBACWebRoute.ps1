@@ -271,7 +271,28 @@ function Get-RBACWebRouteTable {
             $assignments = Get-RBACWebAssignments -Server $Server -Refresh:($Query['refresh'] -eq '1')
             , @(Get-RBACApplicationAssignments -Assignments $assignments -Roles (Get-RBACRoles) | ConvertTo-RBACWebRow)
         }
-        'GET /api/scopes' = { param($Query, $Body, $Server) Assert-RBACWebConnected; , @(Get-RBACManagementScopes | ConvertTo-RBACWebRow) }
+        'GET /api/scopes' = {
+            param($Query, $Body, $Server)
+            Assert-RBACWebConnected
+            # How many assignments name each scope (read, write, exclusive or config), from the cached assignments.
+            $assignments = Get-RBACWebAssignments -Server $Server -Refresh:($Query['refresh'] -eq '1')
+            # The bulk read often leaves the custom scope fields empty, so the per-scope
+            # write map (Get-ManagementRoleAssignment -CustomRecipientWriteScope) is merged in.
+            $pairs = @{}
+            foreach ($a in @($assignments)) {
+                foreach ($n in @($a.CustomRecipientReadScope, $a.CustomRecipientWriteScope, $a.ExclusiveRecipientWriteScope, $a.CustomResourceScope, $a.CustomConfigWriteScope) | Where-Object { $_ }) {
+                    $pairs["$("$($a.Name)".ToLowerInvariant())|$n"] = "$n"
+                }
+            }
+            if ($Query['refresh'] -eq '1') { $script:RBACWriteScopeMap = $null }
+            $writeMap = Get-RBACWriteScopeMap
+            foreach ($k in @($writeMap.Keys)) { $pairs["$k|$($writeMap[$k])"] = "$($writeMap[$k])" }
+            $used = @{}
+            foreach ($n in $pairs.Values) { $used[$n] = 1 + [int]$used[$n] }
+            , @(Get-RBACManagementScopes | ForEach-Object {
+                    $_ | Add-Member -NotePropertyName UsedBy -NotePropertyValue ([int]$used["$($_.Name)"]) -Force -PassThru
+                } | ConvertTo-RBACWebRow)
+        }
         'GET /api/scopes/members' = {
             param($Query, $Body, $Server)
             Assert-RBACWebConnected
@@ -329,7 +350,7 @@ function Get-RBACWebRouteTable {
             param($Query, $Body, $Server)
             Assert-RBACWebConnected
             $kind = Get-RBACWebParam -Source $Query -Name 'kind' -Required
-            if (@('Assignment', 'User', 'Role') -notcontains $kind) { Stop-RBACWebRoute -Status 400 -Message 'kind must be Assignment, User or Role.' }
+            if (@('Assignment', 'User', 'Role', 'Application') -notcontains $kind) { Stop-RBACWebRoute -Status 400 -Message 'kind must be Assignment, User, Role or Application.' }
             $name = Get-RBACWebParam -Source $Query -Name 'name' -Required
             $assignments = Get-RBACWebAssignments -Server $Server
             try { Get-RBACVisualizerModel -Kind $kind -Name $name -Assignments $assignments }
