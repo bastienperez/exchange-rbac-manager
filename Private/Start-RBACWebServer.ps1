@@ -97,7 +97,8 @@ function Test-RBACWebRequest {
         - Host header is exactly one of the allowed hosts (blocks DNS rebinding).
         - Origin, when present, is the server origin. It is required on any request
           that writes (POST, PATCH, PUT, DELETE).
-        - API requests carry the session token in X-RBAC-Token.
+        - API requests carry the session token in X-RBAC-Token, except
+          POST /api/session which swaps the one-time bootstrap code for it.
         - API requests with a body are application/json (forces a CORS preflight
           from any other origin).
         Returns @{ Allowed; Status; Message }.
@@ -130,7 +131,10 @@ function Test-RBACWebRequest {
     }
 
     if ($Path.StartsWith('/api/', [System.StringComparison]::Ordinal) -or $Path -eq '/api') {
-        if (-not (Test-RBACWebToken -Expected $ExpectedToken -Presented $Token)) {
+        # POST /api/session swaps the one-time bootstrap code for the token, so it is
+        # the only API route without a token. Host, Origin and JSON are still enforced.
+        $isSession = ($Path -eq '/api/session' -and $Method.ToUpperInvariant() -eq 'POST')
+        if (-not $isSession -and -not (Test-RBACWebToken -Expected $ExpectedToken -Presented $Token)) {
             return (& $deny 401 'Missing or invalid token.')
         }
         if (@('POST', 'PATCH', 'PUT') -contains $Method.ToUpperInvariant()) {
@@ -313,6 +317,49 @@ function Start-RBACWebListener {
     throw "Could not start the local web server: $($lastError.Exception.Message)"
 }
 
+function New-RBACWebBootstrapCode {
+    <#
+    .SYNOPSIS
+        Issue a new one-time bootstrap code for the launch URL.
+    .DESCRIPTION
+        The browser is opened on /?code=<code>, never on the token: a command line
+        is readable by other local users. The code is random (32 bytes), single use
+        and expires after -Lifetime seconds. Issuing a new code replaces the old one.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [hashtable]$Server,
+        [Parameter()] [int]$Lifetime = 60
+    )
+    $Server.BootCode = New-RBACWebToken
+    $Server.BootExpires = [DateTime]::UtcNow.AddSeconds($Lifetime)
+    return $Server.BootCode
+}
+
+function Invoke-RBACWebSessionExchange {
+    <#
+    .SYNOPSIS
+        Swap a bootstrap code for the session token, once.
+    .DESCRIPTION
+        Constant-time compare. A valid code is invalidated on use. A reused, expired
+        or wrong code gets 401. Returns @{ Status; Body }.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [hashtable]$Server,
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Code
+    )
+    $deny = @{ Status = 401; Body = @{ error = @{ message = 'Invalid or expired code. Start a new session from the PowerShell console.'; detail = '' } } }
+    if ([string]::IsNullOrEmpty($Server.BootCode)) { return $deny }
+    if ([DateTime]::UtcNow -gt $Server.BootExpires) {
+        $Server.BootCode = $null
+        return $deny
+    }
+    if (-not (Test-RBACWebToken -Expected $Server.BootCode -Presented $Code)) { return $deny }
+    $Server.BootCode = $null
+    return @{ Status = 200; Body = @{ token = $Server.Token } }
+}
+
 function Invoke-RBACWebRequest {
     <#
     .SYNOPSIS
@@ -340,6 +387,13 @@ function Invoke-RBACWebRequest {
             return
         }
 
+        if ($path -eq '/api/session' -and $request.HttpMethod -eq 'POST') {
+            $body = Read-RBACWebBody -Request $request
+            $result = Invoke-RBACWebSessionExchange -Server $Server -Code ([string]$body['code'])
+            $status = $result.Status
+            Send-RBACWebJson -Response $response -Status $status -Data $result.Body
+            return
+        }
         if ($path.StartsWith('/api/', [System.StringComparison]::Ordinal)) {
             $result = Invoke-RBACWebRoute -Request $request -Server $Server
             $status = $result.Status
@@ -363,7 +417,7 @@ function Invoke-RBACWebRequest {
     }
     finally {
         $watch.Stop()
-        # Never log the query string: the first page load carries the token.
+        # Never log the query string: the first page load carries the bootstrap code.
         Write-Host ('{0} {1,-6} {2} {3} ({4} ms)' -f (Get-Date -Format 'HH:mm:ss'), $request.HttpMethod, $path, $status, $watch.ElapsedMilliseconds)
     }
 }
@@ -374,7 +428,10 @@ function Start-RBACWebServer {
         Run the local web UI server until shutdown or Ctrl+C.
     .DESCRIPTION
         Binds an HttpListener to a random loopback port, generates a session token and
-        opens the default browser on http://127.0.0.1:<port>/?token=<token>. Requests
+        opens the default browser on http://127.0.0.1:<port>/?code=<code>. The code is
+        single use, valid 60 seconds, and the page swaps it for the token through
+        POST /api/session. The token never appears on a command line, in the address
+        bar history or in the logs. Requests
         run one at a time in this runspace, so the Exchange Online session created by
         Connect-ExchangeOnline stays usable. Static files come from the module's Web
         folder. Stops on POST /api/shutdown or Ctrl+C, then closes the listener and
@@ -384,7 +441,8 @@ function Start-RBACWebServer {
     .PARAMETER NoBrowser
         Do not open the browser (tests and headless use).
     .PARAMETER InfoFile
-        Write { port, token, url } to this file once listening (tests only).
+        Write { port, code, url } to this file once listening (tests only). The token
+        is never written.
     .PARAMETER Demo
         Serve fictitious data from Data/DemoData.json. No tenant connection.
     #>
@@ -415,20 +473,31 @@ function Start-RBACWebServer {
         if ($Demo -and (Get-Command -Name Enable-RBACDemoMode -ErrorAction SilentlyContinue)) {
             Enable-RBACDemoMode -ModuleRoot $moduleRoot
         }
-        $launchUrl = "$($server.BaseUrl)?token=$($server.Token)"
+        $code = New-RBACWebBootstrapCode -Server $server
+        $launchUrl = "$($server.BaseUrl)?code=$code"
         if ($InfoFile) {
-            $info = @{ port = $server.Port; token = $server.Token; url = $launchUrl } | ConvertTo-Json -Compress
+            # The info file carries the one-time code, never the token.
+            $info = @{ port = $server.Port; code = $code; url = $launchUrl } | ConvertTo-Json -Compress
             [System.IO.File]::WriteAllText($InfoFile, $info, [System.Text.UTF8Encoding]::new($false))
             if (-not $IsWindows) { try { & chmod 600 $InfoFile } catch { } }
         }
         Write-Host "Exchange RBAC Manager web UI listening on $($server.BaseUrl)$(if ($Demo) { ' (demo mode)' })"
-        Write-Host 'Press Ctrl+C here, or use Quit in the page, to stop.'
+        Write-Host 'Press Ctrl+C here, or use Quit in the page, to stop. Press L here to open a new browser session.'
         if (-not $NoBrowser) { Open-RBACWebBrowser -Url $launchUrl }
 
         while ($server.Running -and $server.Listener.IsListening) {
             $task = $server.Listener.GetContextAsync()
             # Short waits keep Ctrl+C responsive: the pipeline stops between statements.
-            while (-not $task.AsyncWaitHandle.WaitOne(250)) { }
+            while (-not $task.AsyncWaitHandle.WaitOne(250)) {
+                # L opens a fresh one-time link (after a page reload lost the token).
+                $key = $null
+                try { if ([Console]::KeyAvailable) { $key = [Console]::ReadKey($true) } } catch { }
+                if ($key -and "$($key.KeyChar)" -match '^[lL]$') {
+                    $fresh = New-RBACWebBootstrapCode -Server $server
+                    Open-RBACWebBrowser -Url "$($server.BaseUrl)?code=$fresh"
+                    Write-Host 'Opened a new browser session (one-time link, valid 60 seconds).'
+                }
+            }
             if ($task.IsFaulted) { continue }
             Invoke-RBACWebRequest -Context $task.Result -Server $server
         }
