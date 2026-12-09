@@ -16,7 +16,7 @@ $script:RBACEacDirectNote = 'Direct assignment: not listed in the Exchange admin
 function Get-RBACConnectionState {
     <#
     .SYNOPSIS
-        Connection state for the UI: connected flag, tenant label, versions, platform.
+        Connection state for the UI: connected flag, tenant label, organization, account, versions, platform.
     .DESCRIPTION
         The tenant label is the first non-empty value of Organization,
         UserPrincipalName, TenantId and ConnectionUri from Get-ConnectionInformation,
@@ -27,10 +27,14 @@ function Get-RBACConnectionState {
 
     $connected = [bool](Test-RBACExchangeConnection)
     $tenant = ''
+    $organization = ''
+    $account = ''
     if ($connected) {
         try {
             $info = Get-ConnectionInformation -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($info) {
+                $organization = "$($info.Organization)".Trim()
+                $account = "$($info.UserPrincipalName)".Trim()
                 foreach ($prop in 'Organization', 'UserPrincipalName', 'TenantId', 'ConnectionUri') {
                     $val = "$($info.$prop)".Trim()
                     if ($val) { $tenant = $val; break }
@@ -47,6 +51,8 @@ function Get-RBACConnectionState {
     return [ordered]@{
         connected     = $connected
         tenant        = $tenant
+        organization  = $organization
+        account       = $account
         moduleVersion = if ($modVer) { "$modVer" } else { '' }
         exoVersion    = if ($exoVer) { "$exoVer" } else { '' }
         platform      = $platform
@@ -524,4 +530,96 @@ function Get-RBACVisualizerModel {
     }
     $meta.generated = (Get-Date).ToString('yyyy-MM-dd HH:mm')
     return [ordered]@{ kind = $Kind; meta = $meta; nodes = @($nodes); edges = @($edges) }
+}
+
+function Get-RBACRoleGroupDetail {
+    <#
+    .SYNOPSIS
+        Everything the role group drawer shows: members, roles with cmdlets, assignments.
+    .DESCRIPTION
+        Reads the role group, resolves each member with Get-Recipient (display name,
+        primary SMTP address, type, department; up to -MemberCap members), lists each
+        role with its origin, parent and cmdlets, and the group's role assignments
+        with their write scope. Returns one object. Members that cannot be resolved
+        keep the name stored on the group.
+    .PARAMETER Name
+        Role group name.
+    .PARAMETER Assignments
+        Optional assignments already read, to skip a Get-ManagementRoleAssignment call.
+    .PARAMETER Roles
+        Optional roles already read (Get-RBACRoles), for origin and parent.
+    .EXAMPLE
+        Get-RBACRoleGroupDetail -Name 'Help Desk'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Name,
+        [Parameter()] [object[]]$Assignments,
+        [Parameter()] [object[]]$Roles,
+        [Parameter()] [int]$MemberCap = 200
+    )
+
+    $group = Get-RoleGroup -Identity $Name -ErrorAction Stop | Select-Object -First 1
+    if (-not $group) { throw [System.Management.Automation.ItemNotFoundException]::new("Role group '$Name' not found.") }
+    if (-not $Assignments) { $Assignments = @(Get-RBACRoleAssignments) }
+    if (-not $Roles) { $Roles = @(Get-RBACRoles) }
+    $roleByName = @{}
+    foreach ($r in $Roles) { $roleByName["$($r.Name)"] = $r }
+
+    $memberNames = @($group.Members | ForEach-Object { "$_" } | Where-Object { $_ })
+    $members = foreach ($m in ($memberNames | Select-Object -First $MemberCap)) {
+        $rcp = $null
+        try { $rcp = Get-Recipient -Identity $m -ErrorAction Stop | Select-Object -First 1 } catch { $rcp = $null }
+        [PSCustomObject][ordered]@{
+            Name                 = if ($rcp) { "$($rcp.Name)" } else { $m }
+            PrimarySmtpAddress   = if ($rcp) { "$($rcp.PrimarySmtpAddress)" } else { '' }
+            RecipientTypeDetails = if ($rcp) { "$($rcp.RecipientTypeDetails)" } else { '' }
+            Department           = if ($rcp -and $rcp.PSObject.Properties['Department']) { "$($rcp.Department)" } else { '' }
+            Resolved             = [bool]$rcp
+        }
+    }
+
+    $allCmdlets = @{}
+    $roleRows = foreach ($roleName in @($group.Roles | ForEach-Object { "$_" } | Where-Object { $_ })) {
+        $cmdlets = @()
+        try { $cmdlets = @(Get-RBACRoleEntries -Role $roleName | ForEach-Object { ("$_" -split '\\')[-1] }) } catch { $cmdlets = @() }
+        foreach ($c in $cmdlets) { $allCmdlets[$c] = $true }
+        $info = $roleByName[$roleName]
+        [PSCustomObject][ordered]@{
+            Name    = $roleName
+            Origin  = if ($info) { "$($info.Origin)" } else { '' }
+            Parent  = if ($info) { "$($info.Parent)" } else { '' }
+            Cmdlets = $cmdlets
+        }
+    }
+
+    $related = @(Get-RBACRelatedAssignments -Kind RoleGroup -Name "$($group.Name)" -Assignments $Assignments | ForEach-Object {
+            [PSCustomObject][ordered]@{
+                Name        = "$($_.Name)"
+                Role        = "$($_.Role)"
+                WriteScope  = "$($_.RecipientWriteScope)"
+                CustomScope = "$($_.CustomRecipientWriteScope)"
+                Enabled     = [bool]$_.Enabled
+            }
+        })
+    $scopes = @($related | ForEach-Object { if ($_.CustomScope) { $_.CustomScope } elseif ($_.WriteScope) { $_.WriteScope } else { 'Organization' } } | Sort-Object -Unique)
+
+    $origin = ''
+    $listed = @(Get-RBACRoleGroups) | Where-Object { "$($_.Name)" -eq "$($group.Name)" } | Select-Object -First 1
+    if ($listed) { $origin = "$($listed.Origin)" }
+
+    return [PSCustomObject][ordered]@{
+        Name           = "$($group.Name)"
+        Description    = "$($group.Description)"
+        Origin         = $origin
+        ManagedBy      = @($group.ManagedBy | ForEach-Object { "$_" } | Where-Object { $_ })
+        WhenCreated    = $group.WhenCreated
+        MemberCount    = $memberNames.Count
+        MembersShown   = @($members).Count
+        Members        = @($members)
+        Roles          = @($roleRows)
+        Assignments    = $related
+        WriteScopes    = $scopes
+        CmdletCount    = $allCmdlets.Count
+    }
 }

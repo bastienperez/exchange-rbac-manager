@@ -45,9 +45,9 @@ async function waitForInfo() {
 }
 
 const VIEWS = [
-  ['RoleGroups', 'Role Groups'], ['Roles', 'Roles'], ['Assignments', 'Role Assignments'], ['Applications', 'Applications'],
-  ['Scopes', 'Scopes'], ['UserRights', 'User Rights'], ['Commands', 'Command Lookup'], ['MyCmdlets', 'My Cmdlets'],
-  ['Visualizer', 'RBAC Visualizer'], ['Drift', 'Drift'], ['Audit', 'Audit Log']
+  ['RoleGroups', 'Role groups'], ['Roles', 'Roles'], ['Assignments', 'Role assignments'], ['Applications', 'Applications'],
+  ['Scopes', 'Scopes'], ['UserRights', 'User rights'], ['Commands', 'Command lookup'], ['MyCmdlets', 'My cmdlets'],
+  ['Visualizer', 'RBAC visualizer'], ['Drift', 'Drift'], ['Audit', 'Audit log']
 ];
 
 let browser;
@@ -64,6 +64,34 @@ try {
   await page.waitForSelector('#app:not([hidden])', { timeout: 15000 });
   check(!page.url().includes('code='), 'The launch code is still in the address bar.');
   await page.waitForSelector('.grid tbody tr');
+
+  // Fonts and icons come from Web/assets, not from a CDN.
+  const fonts = await page.evaluate(async () => {
+    await document.fonts.ready;
+    return { sans: document.fonts.check('600 13px "IBM Plex Sans"'), mono: document.fonts.check('12px "IBM Plex Mono"'), icons: document.fonts.check('900 13px "Font Awesome 6 Free"') };
+  });
+  check(fonts.sans && fonts.icons, `Bundled fonts not loaded: ${JSON.stringify(fonts)}`);
+  check((await page.locator('tr.is-custom').count()) > 0, 'Role groups: no custom row is marked.');
+  check((await page.locator('.tab .tnum').count()) >= 3, 'Role groups: the tabs have no counts.');
+  check((await page.textContent('#read-at')).startsWith('Read today at'), 'Role groups: no "Read today at" line.');
+
+  // Role group drawer: members, roles with cmdlets and assignments from the data layer.
+  await page.fill('#search', 'Contoso Sales Helpdesk');
+  await page.waitForTimeout(400);
+  await page.click('.grid tbody tr >> nth=0');
+  await page.waitForSelector('#details .dsec h4:has-text("Members")');
+  const drawerText = await page.textContent('#details');
+  check(drawerText.includes('isaiah.langer@contoso.com'), 'Role group drawer: member mail missing.');
+  check(drawerText.includes('Get-MailboxStatistics'), 'Role group drawer: role cmdlets missing.');
+  check(drawerText.includes('Contoso Mail Recipients Limited-Contoso Sales Helpdesk'), 'Role group drawer: assignment missing.');
+  check(/\d+ of \d+/.test(await page.textContent('#details .pos')), 'Role group drawer: no "N of M" position.');
+  const box = await page.locator('#details').boundingBox();
+  check(box && box.width <= 580 && box.y >= 55, `Drawer geometry: ${JSON.stringify(box)}`);
+  const grid = await page.locator('#grid-host').boundingBox();
+  check(grid && grid.x + grid.width <= box.x + 1, 'The drawer covers the grid.');
+  await page.screenshot({ path: join(out, '00-RoleGroups-drawer.png') });
+  await page.click('#details button[aria-label="Close"]');
+  await page.fill('#search', '');
 
   const rowsOf = () => page.locator('.grid tbody tr').count();
   const idle = () => page.waitForSelector('#loading', { state: 'hidden', timeout: 60000 });
@@ -98,16 +126,16 @@ try {
   // Live filter, chip, details panel with the role cmdlets.
   await page.click('.nav-item[data-view="Roles"]');
   await idle();
-  await page.click('.chip:has-text("Custom")');
+  await page.click('.tab:has-text("Custom")');
   await page.fill('#search', 'contoso');
   await page.waitForTimeout(500);
   check((await rowsOf()) === 3, `Roles filter: expected 3 custom contoso roles, got ${await rowsOf()}.`);
   await page.click('.grid tbody tr >> nth=0');
-  await page.waitForSelector('.insp-section');
+  await page.waitForSelector('#details .dsec h4:has-text("Cmdlets")');
   await page.screenshot({ path: join(out, '12-Roles-details.png') });
 
   // Write flow: edit a custom role, preview, run.
-  await page.click('#actionbar button:has-text("Edit")');
+  await page.click('#details .cmds button:has-text("Edit")');
   await page.waitForSelector('.modal');
   await page.fill('.modal input[list]:not([readonly])', 'Get-MailboxPermission');
   await page.click('.modal button:has-text("Add")');
@@ -122,11 +150,11 @@ try {
   check(editStatus.includes('done'), `Role edit did not report done: ${editStatus}`);
 
   // Built-in objects are refused server side.
-  await page.click('.chip:has-text("Built-in")');
+  await page.click('.tab:has-text("Built-in")');
   await page.fill('#search', '');
   await page.waitForTimeout(500);
   await page.click('.grid tbody tr >> nth=0');
-  await page.click('#actionbar button:has-text("Delete")');
+  await page.click('#details .cmds button:has-text("Delete")');
   await page.click('.modal button:has-text("Continue")');
   await idle();
   await page.waitForTimeout(200);
@@ -138,11 +166,12 @@ try {
   await page.fill('#search', 'Contoso Sales Helpdesk');
   await page.waitForTimeout(500);
   await page.click('.grid tbody tr >> nth=0');
-  await page.click('#actionbar button:has-text("Visualize")');
+  await page.click('#details .links button:has-text("Visualizer")');
   await idle();
   await page.click('#tools button:has-text("Scope members")');
   await idle();
   await page.waitForSelector('.viz-node[aria-label^="RECIPIENTS"]');
+  if (await page.isVisible('#log-body')) await page.click('#log-toggle');
   await page.click('.viz-node[aria-label^="ASSIGNMENT"]');
   await page.screenshot({ path: join(out, '14-Visualizer-members.png') });
 
@@ -174,4 +203,4 @@ if (failures.length) {
   for (const f of failures) console.log(' - ' + f);
   process.exit(1);
 }
-console.log('PASSED: 11 views, filter, details, write preview, guard, visualizer, export, no console error.');
+console.log('PASSED: 11 views, bundled fonts, role group drawer, filter, details, write preview, guard, visualizer, export, no console error.');

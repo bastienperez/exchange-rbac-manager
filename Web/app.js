@@ -22,11 +22,14 @@ const state = {
   lookup: {},        // lookup view key -> last value
   cache: {},         // assignments, roles, scopes
   viz: null,         // { kind, name }
-  loading: 0
+  loading: 0,
+  readAt: {}         // view key -> Date of the last read
 };
 
 let table, details, log, status, viz;
-let vizShifted = false;
+
+const icon = (name) => el('i', { class: `fa-solid fa-${name}`, 'aria-hidden': 'true' });
+const q = (v) => `'${String(v ?? '').replace(/'/g, "''")}'`;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -59,15 +62,19 @@ function invalidate(...keys) {
 
 function renderConnection() {
   const c = state.conn;
-  $('conn-dot').className = 'dot ' + (c.connected ? 'dot-ok' : 'dot-off');
-  $('conn-text').textContent = c.connected ? 'Connected' : 'Not connected';
-  $('conn-tenant').textContent = c.connected ? c.tenant : '';
-  $('btn-connect').disabled = c.connected;
-  $('btn-disconnect').disabled = !c.connected;
-  $('mod-version').textContent = c.moduleVersion ? `Module v${c.moduleVersion}` : '';
-  $('status-exo').textContent = c.exoVersion ? `ExchangeOnlineManagement ${c.exoVersion}` : (c.demo ? 'Demo session' : '');
+  $('session').classList.toggle('on', Boolean(c.connected));
+  $('conn-org').textContent = c.connected ? (c.organization || c.tenant || 'Exchange Online') : 'Not connected';
+  $('conn-tenant').textContent = c.connected ? (c.account || (c.organization ? '' : c.tenant) || '') : 'Connect to read the RBAC data.';
+  $('conn-state').classList.toggle('off', !c.connected);
+  $('conn-demo').hidden = !c.demo;
+  $('btn-connect').hidden = Boolean(c.connected);
+  $('btn-disconnect').hidden = !c.connected;
+  $('opt-wam-row').hidden = Boolean(c.connected);
+  $('opt-device-row').hidden = Boolean(c.connected) || c.platform === 'windows';
+  $('session').title = c.exoVersion ? `ExchangeOnlineManagement ${c.exoVersion}` : (c.demo ? 'Demo session with contoso.com data' : '');
+  $('mod-version').textContent = c.moduleVersion ? `v${c.moduleVersion}` : '';
   $('demo-banner').hidden = !c.demo;
-  $('opt-device-row').hidden = c.platform === 'windows';
+  if (table) table.setEmptyText(c.connected ? 'Nothing to show.' : 'Not connected. Use Connect at the top right.');
 }
 
 async function connect() {
@@ -106,7 +113,7 @@ function renderNav() {
   for (const g of NAV_GROUPS) {
     nav.append(el('div', { class: 'nav-group', text: g.label }));
     for (const key of g.views) {
-      const b = el('button', { type: 'button', class: 'nav-item', 'data-view': key, text: VIEWS[key].nav });
+      const b = el('button', { type: 'button', class: 'nav-item', 'data-view': key }, icon(VIEWS[key].icon), el('span', { text: VIEWS[key].nav }), el('span', { class: 'nav-n' }));
       b.addEventListener('click', () => switchView(key));
       nav.append(b);
     }
@@ -133,21 +140,28 @@ function switchView(key, opts = {}) {
   $('crumbs').textContent = v.crumbs;
   $('view-title').textContent = v.title;
   $('view-desc').textContent = v.desc;
+  $('view-info').title = v.desc;
+  $('view-note').textContent = v.note || '';
   details.hide();
   hideSuggest();
+  closeMenus();
   const isViz = key === 'Visualizer';
   $('grid-host').hidden = isViz;
   $('viz-host').hidden = !isViz;
   $('search-wrap').hidden = isViz;
-  $('grid-mods').hidden = isViz;
-  $('tg-filter').setAttribute('aria-pressed', 'false');
+  $('tabsrow').hidden = isViz;
+  setFilterRow(false);
   const search = $('search');
-  search.value = v.lookup ? (opts.lookup ?? state.lookup[key] ?? '') : (state.search[key] || '');
-  search.placeholder = v.placeholder || 'Search';
-  if (!isViz) table.setColumns(v.columns);
+  search.value = v.lookup ? (opts.lookup ?? state.lookup[key] ?? '') : (opts.search ?? state.search[key] ?? '');
+  search.placeholder = v.placeholder || 'Search (/)';
+  if (!isViz) {
+    table.setColumns(v.columns);
+    table.setRowClass(v.custom ? (r) => (v.custom(r) ? 'is-custom' : '') : null);
+  }
+  renderReadAt();
   renderChips();
   renderTools();
-  renderActionBar(null);
+  renderNavCount();
   if (isViz) { $('status-count').textContent = ''; return enterVisualizer(opts); }
   if (v.lookup && opts.lookup) return runLookup(opts.lookup);
   loadView(false).then(() => {
@@ -158,22 +172,52 @@ function switchView(key, opts = {}) {
   });
 }
 
+function chipContext() {
+  return { assignedRoles: new Set((state.cache.assignments || []).map((a) => a.Role)) };
+}
+
+/** Quick filters as tabs, each with the number of rows it keeps. */
 function renderChips() {
-  const v = VIEWS[state.view];
+  const view = state.view;
+  const v = VIEWS[view];
   const host = $('chips');
   clear(host);
-  host.hidden = !v.chips;
   if (!v.chips) return;
-  if (!state.chip[state.view]) state.chip[state.view] = v.chips[0][0];
+  if (!state.chip[view]) state.chip[view] = v.chips[0][0];
+  const rows = state.data[view];
+  const ctx = chipContext();
   for (const [key, label] of v.chips) {
-    const b = el('button', { type: 'button', class: 'chip', 'aria-pressed': String(state.chip[state.view] === key), text: label });
-    b.addEventListener('click', () => {
-      state.chip[state.view] = key;
+    const on = state.chip[view] === key;
+    let n = '';
+    if (rows && v.chipReloads) n = on ? rows.length : '';
+    else if (rows && !(key === 'unassigned' && !state.cache.assignments)) n = v.chipMatch ? rows.filter((r) => v.chipMatch(r, key, ctx)).length : rows.length;
+    const b = el('button', { type: 'button', role: 'tab', class: 'tab', 'aria-selected': String(on), 'data-chip': key }, label, n === '' ? null : el('span', { class: 'tnum', text: String(n) }));
+    b.addEventListener('click', async () => {
+      state.chip[view] = key;
       renderChips();
-      if (v.chipReloads) loadView(true); else applyFilters();
+      if (v.chipReloads) await loadView(true); else await applyFilters();
+      renderChips();
     });
     host.append(b);
   }
+}
+
+function renderNavCount() {
+  for (const b of document.querySelectorAll('.nav-item')) {
+    const rows = state.data[b.dataset.view];
+    const on = b.dataset.view === state.view;
+    b.querySelector('.nav-n').textContent = on && rows && !VIEWS[b.dataset.view].lookup ? `(${rows.length})` : '';
+  }
+}
+
+function renderReadAt() {
+  const at = state.readAt[state.view];
+  const node = $('read-at');
+  node.hidden = !at || state.view === 'Visualizer';
+  if (!at) return;
+  const time = at.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  const today = at.toDateString() === new Date().toDateString();
+  node.textContent = today ? `Read today at ${time}` : `Read ${at.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} at ${time}`;
 }
 
 /* ---------------------------------------------------------------- data */
@@ -204,12 +248,16 @@ async function loadView(force) {
     status.set('warn', 'Not connected. Connect to Exchange Online to load data.');
     return;
   }
-  if (!force && state.data[key]) { applyFilters(); status.set('info', `${v.title}: ${state.data[key].length} items (cached). Refresh to read again.`); return; }
+  if (!force && state.data[key]) { await applyFilters(); renderChips(); renderNavCount(); status.set('info', `${v.title}: ${state.data[key].length} items (cached). Refresh to read again.`); return; }
   try {
     const rows = await withLoading(LOAD_MSG[key], LOADERS[key]);
     if (state.view !== key) { state.data[key] = rows; return; }
     state.data[key] = rows;
-    applyFilters();
+    state.readAt[key] = new Date();
+    renderReadAt();
+    await applyFilters();
+    renderChips();
+    renderNavCount();
     if (key === 'Drift') status.set(rows.length ? 'warn' : 'ok', rows.length ? `${rows.length} difference(s) against the built-in reference.` : 'No drift against the built-in reference.');
     else if (key === 'Applications') status.set('ok', `${rows.length} application assignment(s), ${rows.filter((r) => r.Reach === 'Whole organization').length} apply to the whole organization.`);
     else status.set('ok', `${v.title}: ${rows.length} loaded.`);
@@ -231,7 +279,7 @@ async function applyFilters() {
     if (!state.cache.assignments && state.conn.connected) {
       try { await withLoading('Loading role assignments', LOADERS.Assignments); } catch (e) { reportError('Could not load assignments', e); }
     }
-    ctx.assignedRoles = new Set((state.cache.assignments || []).map((a) => a.Role));
+    ctx.assignedRoles = chipContext().assignedRoles;
   }
   const out = rows.filter((r) => {
     if (q && !Object.entries(r).some(([k, val]) => !k.startsWith('_') && text(val).toLowerCase().includes(q))) return false;
@@ -246,7 +294,7 @@ function updateCount() {
   const total = (state.data[state.view] || []).length;
   const shown = table.visibleRows().length;
   status.count(null);
-  $('status-count').textContent = shown === total ? `${total} items` : `${shown} of ${total} items`;
+  $('status-count').textContent = `${shown} of ${total}`;
 }
 
 /* ---------------------------------------------------------------- lookups */
@@ -264,6 +312,8 @@ async function runLookup(value) {
     const rows = await withLoading(v.lookup === 'user' ? `Resolving rights of ${value}` : `Looking up ${value}`,
       () => (v.lookup === 'user' ? api.get('/api/users/rights', { user: value }) : api.get('/api/commands/roles', { cmdlet: value })));
     state.data[key] = rows;
+    state.readAt[key] = new Date();
+    renderReadAt();
     applyFilters();
     status.set(rows.length ? 'ok' : 'warn', rows.length ? `${rows.length} result(s) for ${value}.` : `No result for ${value}.`);
   } catch (e) {
@@ -303,8 +353,8 @@ function moveSuggest(delta) {
 
 /* ---------------------------------------------------------------- toolbar and actions */
 
-function button(label, onClick, kind, title) {
-  const b = el('button', { type: 'button', class: 'btn' + (kind ? ' btn-' + kind : ''), text: label, title });
+function button(label, onClick, kind, title, ic) {
+  const b = el('button', { type: 'button', class: 'btn' + (kind ? ' ' + kind : ''), title }, ic ? icon(ic) : null, label);
   b.addEventListener('click', onClick);
   return b;
 }
@@ -317,73 +367,245 @@ function exportCsv() {
   status.set('ok', `Exported ${rows.length} row(s) to ${name}.`);
 }
 
-function renderTools() {
-  const tools = clear($('tools'));
-  const primary = clear($('primary'));
-  const key = state.view;
-  const refresh = () => button('Refresh', () => { if (key === 'Assignments') invalidate('assignments'); loadView(true); });
-  const csv = () => button('Export CSV', exportCsv);
-  switch (key) {
-    case 'RoleGroups': tools.append(refresh(), csv()); primary.append(button('+ New Role Group', newRoleGroup, 'primary')); break;
-    case 'Roles': tools.append(refresh(), csv()); primary.append(button('+ New Role', () => newRole(null), 'primary')); break;
-    case 'Assignments': tools.append(refresh(), csv()); primary.append(button('+ New Assignment', () => newAssignment(), 'primary')); break;
-    case 'Scopes': tools.append(refresh(), csv()); primary.append(button('+ New Scope', newScope, 'primary')); break;
-    case 'Applications': case 'MyCmdlets': case 'Drift': tools.append(refresh(), csv()); break;
-    case 'Audit': tools.append(refresh(), csv()); break;
-    case 'UserRights': case 'Commands': tools.append(csv()); primary.append(button('Lookup', () => runLookup(), 'primary')); break;
-    case 'Visualizer': renderVizTools(tools); break;
-  }
+function refreshView() {
+  if (state.view === 'Visualizer') { if (state.viz) drawViz(); return; }
+  if (VIEWS[state.view].lookup) { runLookup(); return; }
+  if (state.view === 'Assignments') invalidate('assignments');
+  loadView(true);
 }
 
-function renderActionBar(row) {
-  const bar = clear($('actionbar'));
+/** Head actions (Refresh, the primary New button), toolbar tools and the Export menu. */
+function renderTools() {
+  const tools = clear($('tools'));
+  const head = clear($('head-actions'));
   const key = state.view;
-  const sel = [];
-  const danger = [];
-  if (row) {
-    if (key === 'RoleGroups') {
-      sel.push(button('Edit', () => editRoleGroup(row)), button('Copy', () => copyRoleGroup(row)), button('Visualize', () => visualizeRelated('RoleGroup', row.Name)));
-      danger.push(button('Delete', () => deleteObject('role group', '/api/rolegroups', row.Name, ['RoleGroups']), 'danger'));
-    } else if (key === 'Roles') {
-      sel.push(button('Edit', () => editRole(row)), button('Copy', () => newRole(row, true)), button('Visualize', () => openViz('Role', row.Name)));
-      danger.push(button('Delete', () => deleteObject('role', '/api/roles', row.Name, ['Roles']), 'danger'));
-    } else if (key === 'Assignments') {
-      sel.push(button('Edit', () => editAssignment(row)), button('Visualize', () => openViz('Assignment', row.Name)));
-      danger.push(button('Delete', () => deleteObject('role assignment', '/api/assignments', row.Name, ['Assignments', 'assignments']), 'danger'));
-    } else if (key === 'Scopes') {
-      sel.push(button('Edit', () => editScope(row)), button('Preview members', () => previewScope(row.Name)), button('Visualize', () => visualizeRelated('Scope', row.Name)));
-      danger.push(button('Delete', () => deleteObject('scope', '/api/scopes', row.Name, ['Scopes']), 'danger'));
-    } else if (key === 'UserRights' && row.Assignment) {
-      sel.push(button('Visualize', () => openViz('Assignment', row.Assignment)));
-    } else if (key === 'Commands') {
-      sel.push(button('View role', () => switchView('Roles', { select: row.RoleName })));
-    }
-  }
-  bar.hidden = !(sel.length || danger.length);
-  if (bar.hidden) return;
-  bar.append(el('span', { class: 'sel-count', text: '1 selected' }), ...sel);
-  if (danger.length) bar.append(el('span', { class: 'sep', 'aria-hidden': 'true' }), ...danger);
+  const refresh = el('button', { type: 'button', class: 'btn', id: 'btn-refresh', title: 'Read the data again (R)' }, 'Refresh', el('kbd', { text: 'R' }));
+  refresh.addEventListener('click', refreshView);
+  const NEW = {
+    RoleGroups: ['New role group', newRoleGroup], Roles: ['New role', () => newRole(null)],
+    Assignments: ['New assignment', () => newAssignment()], Scopes: ['New scope', newScope]
+  };
+  if (key !== 'Visualizer') head.append(refresh);
+  if (NEW[key]) head.append(button(NEW[key][0], NEW[key][1], 'primary', null, 'plus'));
+  if (VIEWS[key].lookup) tools.append(button('Look up', () => runLookup(), 'primary', 'Run the lookup (Enter)'));
+  if (key === 'Visualizer') renderVizTools(tools);
+  const menu = clear($('export-menu'));
+  const item = el('button', { type: 'button', role: 'menuitem', class: 'menu-item' }, icon('file-csv'), 'Export the shown rows to CSV');
+  item.addEventListener('click', () => { closeMenus(); exportCsv(); });
+  menu.append(item);
+}
+
+function closeMenus() {
+  for (const m of document.querySelectorAll('.menu')) m.hidden = true;
+  for (const b of document.querySelectorAll('[aria-haspopup="true"]')) b.setAttribute('aria-expanded', 'false');
+}
+
+function toggleMenu(btn, menu) {
+  const open = menu.hidden;
+  closeMenus();
+  menu.hidden = !open;
+  btn.setAttribute('aria-expanded', String(open));
+  if (open) { const first = menu.querySelector('.menu-item'); if (first) first.focus(); }
+}
+
+function setFilterRow(on) {
+  $('tg-filter').setAttribute('aria-pressed', String(on));
+  $('tg-filter-menu').setAttribute('aria-checked', String(on));
+  table.setFilterRow(on);
 }
 
 /* ---------------------------------------------------------------- details */
 
-async function showRowDetails(row) {
-  renderActionBar(row);
-  if (!row) { details.hide(); return; }
+function rowTitle(row) {
+  return row.Name || row.Cmdlet || row.User || row.RoleName || row.Application || row.Object || '';
+}
+
+function openAudit(name) {
+  state.search.Audit = name;
+  switchView('Audit', { search: name });
+}
+
+/** Drawer head buttons for the selected row: actions beside the command, links beside the title. */
+function rowButtons(row) {
+  const key = state.view;
+  const actions = [];
+  const links = [];
+  const vizLink = (fn) => links.push({ label: 'Visualizer', icon: 'diagram-project', onClick: fn });
+  const auditLink = (name) => links.push({ label: 'Audit log', icon: 'clock-rotate-left', onClick: () => openAudit(name) });
+  const edit = (fn) => actions.push({ label: 'Edit', icon: 'pen', onClick: fn });
+  const del = (kind, path, reload) => actions.push({ label: 'Delete', icon: 'trash', danger: true, onClick: () => deleteObject(kind, path, row.Name, reload) });
+  switch (key) {
+    case 'RoleGroups':
+      vizLink(() => visualizeRelated('RoleGroup', row.Name)); auditLink(row.Name);
+      edit(() => editRoleGroup(row));
+      actions.push({ label: 'Copy group', icon: 'copy', onClick: () => copyRoleGroup(row) });
+      del('role group', '/api/rolegroups', ['RoleGroups']);
+      break;
+    case 'Roles':
+      vizLink(() => openViz('Role', row.Name)); auditLink(row.Name);
+      edit(() => editRole(row));
+      actions.push({ label: 'Copy role', icon: 'copy', onClick: () => newRole(row, true) });
+      del('role', '/api/roles', ['Roles']);
+      break;
+    case 'Assignments':
+      vizLink(() => openViz('Assignment', row.Name)); auditLink(row.Name);
+      edit(() => editAssignment(row));
+      del('role assignment', '/api/assignments', ['Assignments', 'assignments']);
+      break;
+    case 'Scopes':
+      vizLink(() => visualizeRelated('Scope', row.Name)); auditLink(row.Name);
+      edit(() => editScope(row));
+      actions.push({ label: 'Preview members', icon: 'users-viewfinder', onClick: () => previewScope(row.Name) });
+      del('scope', '/api/scopes', ['Scopes']);
+      break;
+    case 'Applications':
+      if (row.Name) vizLink(() => openViz('Assignment', row.Name));
+      break;
+    case 'UserRights':
+      if (row.Assignment) vizLink(() => openViz('Assignment', row.Assignment));
+      break;
+    case 'Commands':
+      vizLink(() => openViz('Role', row.RoleName));
+      actions.push({ label: 'View role', icon: 'arrow-right', onClick: () => switchView('Roles', { select: row.RoleName }) });
+      break;
+    case 'MyCmdlets':
+      actions.push({ label: 'Roles that grant it', icon: 'magnifying-glass', onClick: () => switchView('Commands', { lookup: row.Name }) });
+      break;
+  }
+  return { actions, links };
+}
+
+function rowPill(row) {
   const v = VIEWS[state.view];
+  if (v.custom) return v.custom(row) ? { text: 'Custom', accent: true } : { text: row.Origin || 'Built-in' };
+  if (row.Change) return { text: row.Change, accent: row.Change !== 'Added' };
+  if (row.Enabled === false) return { text: 'Disabled' };
+  return { text: v.kind, kind: true };
+}
+
+function rowSub(row) {
+  const v = VIEWS[state.view];
+  const d = row.Description ? ` ${String(row.Description).trim()}` : '';
+  switch (state.view) {
+    case 'RoleGroups': return `Role group.${d}`;
+    case 'Roles': return `${row.Origin === 'Custom' ? 'Custom role' : 'Role'}${row.Parent ? `, parent ${row.Parent}` : ''}.${d}`;
+    case 'Assignments': return `${row.Role} assigned to ${row.RoleAssignee}${row.RoleAssigneeType ? ` (${row.RoleAssigneeType})` : ''}.`;
+    case 'Applications': return `${row.Role}, ${String(row.Reach || '').toLowerCase()}.`;
+    case 'Scopes': return `${row.ScopeRestrictionType || 'Scope'}.${d}`;
+    case 'UserRights': return `${row.Role} for ${row.User}, granted via ${row.Via}.`;
+    case 'Commands': return `Grants ${state.lookup.Commands || 'the cmdlet'}.${d}`;
+    default: return d.trim() || v.desc;
+  }
+}
+
+function rowChips(row) {
+  switch (state.view) {
+    case 'RoleGroups': return [{ label: 'Members', value: row.MemberCount ?? 0 }, { label: 'Roles', value: row.RoleCount ?? 0 }];
+    case 'Roles': return [{ label: 'Type', value: row.RoleType }];
+    case 'Assignments': return [{ label: 'Role', value: row.Role }, { label: 'Write scope', value: row.RecipientWriteScope }];
+    case 'Applications': return [{ label: 'Applies to', value: row.Reach }, { label: 'Role type', value: row.RoleOrigin }];
+    case 'Scopes': return [{ label: 'Type', value: row.ScopeRestrictionType }];
+    case 'UserRights': return [{ label: 'Write scope', value: row.WriteScope }];
+    default: return [];
+  }
+}
+
+async function showRowDetails(row) {
+  if (!row) { details.hide(); return; }
+  const view = state.view;
+  const v = VIEWS[view];
   const header = Object.fromEntries((v.columns || []).map((c) => [c.key, c.header]));
-  const rows = Object.entries(row).filter(([k]) => !k.startsWith('_')).map(([k, val]) => ({ key: header[k] || k, value: val }));
-  const title = row.Name || row.Cmdlet || row.User || row.RoleName || row.Application || '';
-  details.show({ badge: v.badge, title, rows });
+  const hidden = new Set(['Name', 'Members', 'Roles', 'MemberCount', 'RoleCount', 'Origin']);
+  const rows = Object.entries(row).filter(([k]) => !k.startsWith('_') && !(view === 'RoleGroups' && hidden.has(k))).map(([k, val]) => ({ key: header[k] || k, value: val }));
+  const { actions, links } = rowButtons(row);
+  details.show({
+    pill: rowPill(row), title: rowTitle(row), sub: rowSub(row), chips: rowChips(row),
+    command: v.command ? v.command(row) : '', actions, links, rows, pos: table.position()
+  });
+  setDrawerOpen(true);
   try {
-    if (state.view === 'Roles') {
+    if (view === 'RoleGroups') await roleGroupDrawer(row);
+    else if (view === 'Roles') {
       const entries = await api.get('/api/roles/entries', { name: row.Name });
-      if (details.isOpen()) details.addSection(`Cmdlets (${entries.length})`, entries.map((e) => ({ text: e.ShortName, nav: { view: 'Commands', name: e.ShortName } })));
-    } else if (state.view === 'Scopes') {
+      if (details.isOpen() && state.view === view) {
+        details.setChip('Cmdlets', entries.length);
+        details.addBlock(`Cmdlets (${entries.length})`, cmdletGroups(entries), true);
+      }
+    } else if (view === 'Scopes') {
       const used = await api.get('/api/related', { kind: 'Scope', name: row.Name });
-      if (details.isOpen()) details.addSection(`Used by (${used.length} assignments)`, used.map((a) => ({ text: `${a.Name} [${a.Usage} → ${a.Role}]`, nav: { view: 'Assignments', name: a.Name } })));
+      if (details.isOpen() && state.view === view) {
+        details.setChip('Used by', `${used.length} assignment${used.length === 1 ? '' : 's'}`);
+        details.addSection(`Used by (${used.length} assignments)`, used.map((a) => ({ text: a.Name, note: `${a.Usage}, ${a.Role}`, nav: { view: 'Assignments', name: a.Name } })), true);
+      }
     }
   } catch (e) { reportError('Could not read details', e); }
+}
+
+/** Cmdlets of a role, grouped by verb group, in monospace. */
+function cmdletGroups(entries) {
+  const box = el('div');
+  const groups = new Map();
+  for (const e of entries) {
+    const g = e.Group || 'Other';
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(e.ShortName);
+  }
+  for (const [g, names] of groups) box.append(el('div', { class: 'cm' }, el('span', { class: 'grp', text: `${g}:` }), names.join(', ')));
+  if (!entries.length) box.append(el('p', { class: 'dempty', text: 'No cmdlet.' }));
+  return box;
+}
+
+/** Members, roles with their cmdlets, and assignments of a role group, read from the data layer. */
+async function roleGroupDrawer(row) {
+  const d = await api.get('/api/rolegroups/detail', { name: row.Name });
+  if (!details.isOpen() || state.view !== 'RoleGroups' || rowTitle(table.selected() || {}) !== row.Name) return;
+  details.setChip('Cmdlets', d.CmdletCount);
+  details.setChip('Write scope', (d.WriteScopes || []).join(', ') || 'Organization');
+  details.addRows([
+    { key: 'Write scope', value: (d.Assignments || []).map((a) => a.WriteScope).filter(Boolean).join('; ') || 'Organization' },
+    { key: 'Managed by', value: (d.ManagedBy || []).join(', ') },
+    { key: 'Created', value: d.WhenCreated ? text(d.WhenCreated, 'date') : '' }
+  ]);
+  const sub = document.querySelector('#details .dh .sub');
+  if (sub) sub.textContent = `Role group${d.ManagedBy && d.ManagedBy.length ? `, managed by ${d.ManagedBy.join(', ')}` : ''}.${d.Description ? ` ${d.Description}` : ''}`;
+
+  const members = el('table', { class: 'mini' }, el('colgroup', {}, el('col', { class: 'c-name' }), el('col', { class: 'c-mail' }), el('col')));
+  const mb = el('tbody');
+  for (const m of d.Members || []) mb.append(el('tr', {}, el('td', { text: m.Name, title: m.Name }), el('td', { class: 's', text: m.PrimarySmtpAddress || '-', title: m.PrimarySmtpAddress || '' }), el('td', { class: 's', text: m.Department || m.RecipientTypeDetails || '' })));
+  members.append(mb);
+  const memberBox = el('div', {}, members);
+  if (!(d.Members || []).length) memberBox.replaceChildren(el('p', { class: 'dempty', text: 'No members.' }));
+  if (d.MemberCount > d.MembersShown) memberBox.append(el('p', { class: 'hint', text: `Showing ${d.MembersShown} of ${d.MemberCount} members.` }));
+  details.addBlock(`Members (${d.MemberCount})`, memberBox, true);
+
+  const roles = el('div');
+  for (const r of d.Roles || []) {
+    const nameBtn = el('button', { type: 'button', class: 'link-btn', text: r.Name });
+    nameBtn.addEventListener('click', () => navigate({ view: 'Roles', name: r.Name }));
+    const meta = [r.Origin === 'Custom' ? 'custom' : (r.Origin ? r.Origin.toLowerCase() : ''), r.Parent ? `parent ${r.Parent}` : ''].filter(Boolean).join(', ');
+    roles.append(el('div', { class: 'role-item' },
+      el('div', {}, el('b', {}, nameBtn), meta ? `, ${meta}` : ''),
+      el('div', { class: 'cm', text: (r.Cmdlets || []).length ? r.Cmdlets.join(', ') : 'No cmdlet.' })));
+  }
+  if (!(d.Roles || []).length) roles.append(el('p', { class: 'dempty', text: 'No roles.' }));
+  details.addBlock(`Roles (${(d.Roles || []).length})`, roles, true);
+
+  details.addSection(`Assignments (${(d.Assignments || []).length})`, (d.Assignments || []).map((a) => ({
+    text: a.Name, note: `write scope ${a.CustomScope || a.WriteScope || 'Organization'}${a.Enabled === false ? ', disabled' : ''}`, nav: { view: 'Assignments', name: a.Name }
+  })), true);
+}
+
+/**
+ * Every view makes room for the drawer, so it never hides rows or the visualizer's
+ * tools (Export PNG sat under it). The visualizer fits its graph to the space left.
+ */
+function setDrawerOpen(open) {
+  const shell = $('app');
+  const inViz = state.view === 'Visualizer';
+  const was = shell.classList.contains('drawer-open');
+  shell.classList.toggle('drawer-open', open);
+  shell.classList.toggle('drawer-wide', open && !inViz && details.isWide());
+  if (inViz && was !== open) requestAnimationFrame(() => viz.resize());
 }
 
 function navigate(nav) {
@@ -580,7 +802,7 @@ async function drawViz() {
   try {
     const model = await withLoading(`Drawing ${name}`, () => api.get('/api/visualizer', { kind, name }));
     viz.render(model);
-    $('view-title').textContent = `RBAC Visualizer: ${model.meta.title}`;
+    $('view-title').textContent = `RBAC visualizer: ${model.meta.title}`;
     $('crumbs').textContent = `RBAC / Visualizer / ${kind}`;
     $('view-desc').textContent = kind === 'Assignment'
       ? 'One assignment in the centre, three spokes out: Role, Assignee, Scope.'
@@ -596,20 +818,22 @@ async function drawViz() {
 
 function renderVizTools(tools) {
   const isAssign = state.viz && state.viz.kind === 'Assignment';
+  const layout = button(`Layout: ${viz ? viz.layoutName() : 'Blocks'}`, () => { layout.lastChild.textContent = `Layout: ${viz.cycleLayout()}`; }, null, 'Change the layout', 'shapes');
   tools.append(
-    button('Assignment…', pickVizAssignment),
-    button('User…', pickVizUser),
-    button('Role…', pickVizRole),
+    button('Assignment', pickVizAssignment, null, 'Pick an assignment', 'link'),
+    button('User', pickVizUser, null, 'Pick a user', 'user'),
+    button('Role', pickVizRole, null, 'Pick a role', 'id-badge'),
     el('span', { class: 'sep', 'aria-hidden': 'true' }),
-    button('Zoom in', () => viz.zoom(1.2)),
-    button('Zoom out', () => viz.zoom(1 / 1.2)),
-    button('Center', () => viz.center()),
-    button(viz && viz.membersOpen() ? 'Hide scope members' : 'Scope members', toggleMembers, null, isAssign ? '' : 'Pick an assignment to visualize first.'),
-    button(`Layout: ${viz ? viz.layoutName() : 'Blocks'}`, (e) => { e.currentTarget.textContent = `Layout: ${viz.cycleLayout()}`; }),
+    button('', () => viz.zoom(1.2), 'icon', 'Zoom in', 'magnifying-glass-plus'),
+    button('', () => viz.zoom(1 / 1.2), 'icon', 'Zoom out', 'magnifying-glass-minus'),
+    button('Center', () => viz.center(), null, 'Fit the graph', 'compress'),
+    button(viz && viz.membersOpen() ? 'Hide scope members' : 'Scope members', toggleMembers, null, isAssign ? 'Show the recipients of the write scope' : 'Pick an assignment to visualize first.', 'users'),
+    layout,
     el('span', { class: 'sep', 'aria-hidden': 'true' }),
-    button('Export PNG', exportPng),
-    button('Export HTML', exportHtml)
+    button('Export PNG', exportPng, null, 'Download the graph as PNG', 'image'),
+    button('Export HTML', exportHtml, null, 'Download the graph as an HTML page', 'file-code')
   );
+  for (const b of tools.querySelectorAll('.btn.icon')) b.setAttribute('aria-label', b.title);
 }
 
 async function pickVizAssignment() {
@@ -651,12 +875,20 @@ async function toggleMembers() {
 }
 
 async function onVizNode(node) {
-  if (!details.isOpen()) { viz.panBy(-180); vizShifted = true; }
-  details.show({ badge: node.badge || node.type.toUpperCase(), title: node.label, rows: (node.rows || []).map((r) => ({ key: r.key, value: r.value })), nav: node.nav });
+  const label = String(node.badge || node.type || 'Node');
+  details.show({
+    pill: { text: label.charAt(0) + label.slice(1).toLowerCase(), kind: true }, title: node.label,
+    rows: (node.rows || []).map((r) => ({ key: r.key, value: r.value })),
+    nav: node.nav ? { ...node.nav, label: `${node.nav.label} →`.replace(/ → →$/, ' →') } : null
+  });
+  setDrawerOpen(true);
   if (node.cmdletsRole) {
     try {
       const entries = await api.get('/api/roles/entries', { name: node.cmdletsRole });
-      if (details.isOpen()) details.addSection(`Cmdlets (${entries.length})`, entries.map((e) => ({ text: `${e.ShortName} (${e.Group})`, nav: { view: 'Commands', name: e.ShortName } })));
+      if (details.isOpen()) {
+        details.setChip('Cmdlets', entries.length);
+        details.addBlock(`Cmdlets (${entries.length})`, cmdletGroups(entries), true);
+      }
     } catch (e) { reportError('Could not read the role cmdlets', e); }
   }
 }
@@ -690,7 +922,9 @@ function wire() {
   });
   details = createDetails($('details'), {
     onNavigate: navigate,
-    onClose: () => { if (vizShifted && state.view === 'Visualizer') viz.panBy(180); vizShifted = false; }
+    onClose: () => setDrawerOpen(false),
+    onStep: (delta) => table.step(delta),
+    onWide: () => setDrawerOpen(true)
   });
   log = createLog({ text: $('log-text'), count: $('log-count'), body: $('log-body'), toggle: $('log-toggle') });
   status = createStatus({ dot: $('status-dot'), text: $('status-text'), count: $('status-count') }, log);
@@ -720,18 +954,28 @@ function wire() {
   });
   search.addEventListener('blur', () => setTimeout(hideSuggest, 150));
 
-  $('tg-filter').addEventListener('click', (e) => {
-    const on = e.currentTarget.getAttribute('aria-pressed') !== 'true';
-    e.currentTarget.setAttribute('aria-pressed', String(on));
-    table.setFilterRow(on);
-    updateCount();
-  });
+  const toggleFilter = () => { setFilterRow($('tg-filter').getAttribute('aria-pressed') !== 'true'); updateCount(); closeMenus(); };
+  $('tg-filter').addEventListener('click', toggleFilter);
+  $('tg-filter-menu').addEventListener('click', toggleFilter);
   $('tg-wrap').addEventListener('click', (e) => {
-    const on = e.currentTarget.getAttribute('aria-pressed') !== 'true';
-    e.currentTarget.setAttribute('aria-pressed', String(on));
+    const on = e.currentTarget.getAttribute('aria-checked') !== 'true';
+    e.currentTarget.setAttribute('aria-checked', String(on));
     table.setWrap(on);
+    closeMenus();
   });
-  $('btn-autofit').addEventListener('click', () => table.autoFit());
+  $('btn-autofit').addEventListener('click', () => { table.autoFit(); closeMenus(); });
+  $('btn-view-menu').addEventListener('click', (e) => { e.stopPropagation(); toggleMenu(e.currentTarget, $('view-menu')); });
+  $('btn-export-menu').addEventListener('click', (e) => { e.stopPropagation(); toggleMenu(e.currentTarget, $('export-menu')); });
+  document.addEventListener('click', (e) => { if (!e.target.closest('.menu-wrap')) closeMenus(); });
+  const toggleSidebar = () => {
+    const off = $('app').classList.toggle('no-sidebar');
+    $('btn-sidebar').setAttribute('aria-expanded', String(!off));
+    $('btn-expand').setAttribute('aria-pressed', String(off));
+    if (state.view === 'Visualizer') viz.resize();
+  };
+  $('btn-sidebar').addEventListener('click', toggleSidebar);
+  $('btn-expand').addEventListener('click', toggleSidebar);
+  wireGoto();
   $('btn-connect').addEventListener('click', connect);
   $('btn-disconnect').addEventListener('click', disconnect);
   $('btn-quit').addEventListener('click', quit);
@@ -743,11 +987,93 @@ function wire() {
 
   document.addEventListener('keydown', (e) => {
     if (document.querySelector('.modal')) return;
-    if (e.key === '/' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName) && !$('search-wrap').hidden) {
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      $('goto').focus();
+    } else if (e.key === '/' && !typing && !$('search-wrap').hidden) {
       e.preventDefault();
       $('search').focus();
-    } else if (e.key === 'Escape' && details.isOpen() && document.activeElement.tagName !== 'INPUT') {
-      details.hide();
+    } else if ((e.key === 'r' || e.key === 'R') && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      refreshView();
+    } else if (e.key === 'Escape' && !typing) {
+      if (document.querySelector('.menu:not([hidden])')) closeMenus();
+      else if (details.isOpen()) details.hide();
+    }
+  });
+}
+
+/* ---------------------------------------------------------------- go to (Ctrl K) */
+
+const GOTO_SOURCES = [
+  ['RoleGroups', 'Role group', 'Name'], ['Roles', 'Role', 'Name'], ['Scopes', 'Scope', 'Name'], ['Assignments', 'Assignment', 'Name']
+];
+let gotoIdx = -1;
+let gotoLoaded = false;
+
+async function gotoEnsureData() {
+  if (gotoLoaded || !state.conn.connected) return;
+  gotoLoaded = true;
+  for (const [key] of GOTO_SOURCES) {
+    if (state.data[key]) continue;
+    try { state.data[key] = await LOADERS[key](); state.readAt[key] = new Date(); } catch { gotoLoaded = false; }
+  }
+}
+
+const gotoSearch = debounce(async () => {
+  const qv = $('goto').value.trim().toLowerCase();
+  const ul = clear($('goto-list'));
+  gotoIdx = -1;
+  if (qv.length < 2) { ul.hidden = true; return; }
+  await gotoEnsureData();
+  const hits = [];
+  for (const [key, kind, field] of GOTO_SOURCES) {
+    for (const r of state.data[key] || []) {
+      if (String(r[field] || '').toLowerCase().includes(qv)) hits.push({ kind, name: r[field], go: () => switchView(key, { select: r[field], search: '' }) });
+      if (hits.length > 40) break;
+    }
+  }
+  if (state.conn.connected) {
+    try {
+      for (const c of (await api.get('/api/commands/suggest', { q: qv })).slice(0, 8)) hits.push({ kind: 'Cmdlet', name: c, cmd: true, go: () => switchView('Commands', { lookup: c }) });
+    } catch { /* suggestions are optional */ }
+  }
+  hits.slice(0, 30).forEach((h, i) => {
+    const li = el('li', { role: 'option', id: `go-${i}` }, el('span', { class: 'kind', text: h.kind }), el('span', { class: h.cmd ? 'cmdname' : '', text: h.name }));
+    li.addEventListener('mousedown', (e) => { e.preventDefault(); gotoPick(h); });
+    li._hit = h;
+    ul.append(li);
+  });
+  if (!hits.length) ul.append(el('li', { class: 'muted', text: state.conn.connected ? 'No match.' : 'Connect first.' }));
+  ul.hidden = false;
+}, 150);
+
+function gotoPick(h) {
+  $('goto').value = '';
+  $('goto-list').hidden = true;
+  $('goto').blur();
+  h.go();
+}
+
+function wireGoto() {
+  const input = $('goto');
+  input.addEventListener('input', gotoSearch);
+  input.addEventListener('blur', () => setTimeout(() => { $('goto-list').hidden = true; }, 150));
+  input.addEventListener('keydown', (e) => {
+    const items = [...$('goto-list').children].filter((li) => li._hit);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!items.length) return;
+      e.preventDefault();
+      gotoIdx = (gotoIdx + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      items.forEach((li, i) => li.setAttribute('aria-selected', String(i === gotoIdx)));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const li = items[Math.max(0, gotoIdx)];
+      if (li) gotoPick(li._hit);
+    } else if (e.key === 'Escape') {
+      $('goto-list').hidden = true;
+      input.blur();
     }
   });
 }

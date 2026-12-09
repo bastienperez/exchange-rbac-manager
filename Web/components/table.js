@@ -8,10 +8,14 @@
 //   selected()           the selected row or null
 //   selectBy(key, value) select and scroll to the first matching row
 //   setWrap(bool), setFilterRow(bool), autoFit(), focus()
+//   setRowClass(fn(row)), position() { index, total }, step(delta)
+// A badge function returns a tone (warn, ok, err) or null for plain text.
 
 import { el, clear, text } from './util.js';
 
 export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
+  let rowClass = null;
+  let emptyText = 'Nothing to show.';
   let columns = [];
   let rows = [];
   let shown = [];
@@ -47,6 +51,10 @@ export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
     clear(colgroup);
     clear(thead);
     const tr = el('tr');
+    // Columns without a width share what is left, but never shrink below 200 px.
+    const fixed = columns.reduce((n, c) => n + (Number(widths[c.key] || c.width) || 0), 0);
+    const flexible = columns.filter((c) => !(widths[c.key] || c.width)).length;
+    table.style.minWidth = `${fixed + flexible * 200}px`;
     columns.forEach((col, i) => {
       const c = el('col');
       const w = widths[col.key] || col.width;
@@ -115,17 +123,16 @@ export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
   function renderCell(row, col) {
     const value = cellValue(row, col);
     const display = text(value, col.format);
-    const td = el('td', { class: (col.align === 'right' ? 'num' : '') });
+    const cls = [col.align === 'right' ? 'num' : '', value === 0 ? 'zero' : '', col.muted ? 'sec' : '', col.mono ? 'mono' : ''].filter(Boolean).join(' ');
+    const td = el('td', { class: cls });
     if (!display) {
       td.append(el('span', { class: 'nil', text: '-' }));
       return td;
     }
-    td.title = display;
-    if (col.badge) {
-      const tone = col.badge(display);
-      const b = el('span', { class: 'badge' + (tone ? ' badge-' + tone : ''), text: display });
-      if (col.tip && display !== col.tipSkip) b.title = col.tip;
-      td.append(b);
+    td.title = col.tip && display !== col.tipSkip ? `${display}. ${col.tip}` : display;
+    const tone = col.badge ? col.badge(display) : null;
+    if (tone) {
+      td.append(el('span', { class: 'badge badge-' + tone, text: display }));
     } else {
       td.textContent = display;
     }
@@ -142,14 +149,14 @@ export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
         tabindex: '-1',
         'data-i': i,
         'aria-selected': row === selectedRow ? 'true' : 'false',
-        class: row.Enabled === false ? 'row-disabled' : ''
+        class: [row.Enabled === false ? 'row-disabled' : '', rowClass ? rowClass(row) : ''].filter(Boolean).join(' ')
       });
       columns.forEach((col) => tr.append(renderCell(row, col)));
       frag.append(tr);
     });
     tbody.append(frag);
     empty.hidden = shown.length > 0;
-    empty.textContent = rows.length ? 'No row matches the filters.' : 'Nothing to show.';
+    empty.textContent = rows.length ? 'No row matches the filters.' : emptyText;
     if (selectedRow && !shown.includes(selectedRow)) select(null);
   }
 
@@ -203,6 +210,14 @@ export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
       renderBody();
     },
     visibleRows: () => shown,
+    setRowClass(fn) { rowClass = fn; },
+    setEmptyText(t) { emptyText = t || 'Nothing to show.'; },
+    position: () => ({ index: selectedRow ? shown.indexOf(selectedRow) : -1, total: shown.length }),
+    step(delta) {
+      const i = selectedRow ? shown.indexOf(selectedRow) : -1;
+      const next = shown[i + delta];
+      if (next) select(next, true);
+    },
     selected: () => selectedRow,
     select: (row) => select(row, true),
     selectBy(key, value) {
