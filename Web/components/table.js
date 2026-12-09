@@ -8,15 +8,17 @@
 //   selected()           the selected row or null
 //   selectBy(key, value) select and scroll to the first matching row
 //   setWrap(bool), setFilterRow(bool), autoFit(), focus()
-//   setRowClass(fn(row)), position() { index, total }, step(delta)
+//   setRowClass(fn(row)), setRowTags(fn(row) -> [[label, tone]]), position() { index, total }, step(delta)
 // A badge function returns a tone (warn, ok, err) or null for plain text.
 
 import { el, clear, text } from './util.js';
 
 export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
   let rowClass = null;
+  let rowTags = null;
   let emptyText = 'Nothing to show.';
   let columns = [];
+  let allColumns = [];
   let rows = [];
   let shown = [];
   let sort = { key: null, dir: 1 };
@@ -34,8 +36,9 @@ export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
   const scroller = el('div', { class: 'grid-scroll' }, table, empty);
   clear(host).append(scroller);
 
+  // col.display(row) derives the shown value from the whole row (sort and filters use it too).
   function cellValue(row, col) {
-    return row[col.key];
+    return col.display ? col.display(row) : row[col.key];
   }
 
   function compare(a, b) {
@@ -115,26 +118,40 @@ export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
     for (const [key, f] of Object.entries(filters)) {
       const needle = (f || '').trim().toLowerCase();
       if (!needle) continue;
-      if (!text(row[key]).toLowerCase().includes(needle)) return false;
+      const col = columns.find((c) => c.key === key);
+      if (!text(col ? cellValue(row, col) : row[key]).toLowerCase().includes(needle)) return false;
     }
     return true;
   }
 
   function renderCell(row, col) {
     const value = cellValue(row, col);
-    const display = text(value, col.format);
-    const cls = [col.align === 'right' ? 'num' : '', value === 0 ? 'zero' : '', col.muted ? 'sec' : '', col.mono ? 'mono' : ''].filter(Boolean).join(' ');
+    const full = text(value, col.format);
+    const display = full && col.show ? col.show(full) : full;
+    const dim = col.muted || (col.dim && col.dim(display));
+    const cls = [col.align === 'right' ? 'num' : '', value === 0 ? 'zero' : '', dim ? 'sec' : '', col.mono ? 'mono' : '', col.nowrap ? 'clip' : ''].filter(Boolean).join(' ');
     const td = el('td', { class: cls });
     if (!display) {
       td.append(el('span', { class: 'nil', text: '-' }));
       return td;
     }
-    td.title = col.tip && display !== col.tipSkip ? `${display}. ${col.tip}` : display;
+    const raw = col.display ? text(row[col.key]) : '';
+    const hover = raw && raw !== full ? `${full} (${raw})` : full;
+    td.title = col.tip && text(value) !== col.tipSkip ? `${hover}. ${col.tip}` : hover;
     const tone = col.badge ? col.badge(display) : null;
     if (tone) {
       td.append(el('span', { class: 'badge badge-' + tone, text: display }));
     } else {
       td.textContent = display;
+    }
+    const tags = rowTags && col === columns[0] ? rowTags(row) : [];
+    if (tags.length) {
+      // Name and badges on one line: the name gives way (ellipsis, full text in the title), never the badge.
+      const name = el('span', { class: 'cell-name', text: td.textContent });
+      const line = el('span', { class: 'cell-tagged' }, name);
+      for (const [label, t] of tags) line.append(el('span', { class: 'badge badge-tag badge-' + t, text: label }));
+      td.textContent = '';
+      td.append(line);
     }
     return td;
   }
@@ -200,17 +217,32 @@ export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
   return {
     setColumns(cols) {
       columns = cols;
+      allColumns = cols;
       sort = { key: null, dir: 1 };
       filters = {};
       widths = {};
+      // A new view starts empty and at the top: never the previous view's rows under new headers.
+      rows = [];
+      shown = [];
+      selectedRow = null;
+      clear(tbody);
+      empty.hidden = true;
+      scroller.scrollTop = 0;
+      scroller.scrollLeft = 0;
       renderHead();
     },
     setRows(r) {
       rows = r || [];
+      // col.hideEmpty: a column with no value in any row is left out (an OU nobody sets).
+      if (allColumns.some((c) => c.hideEmpty)) {
+        const keep = allColumns.filter((c) => !c.hideEmpty || rows.some((x) => text(x[c.key]) && text(x[c.key]) !== '-'));
+        if (keep.length !== columns.length) { columns = keep; renderHead(); }
+      }
       renderBody();
     },
     visibleRows: () => shown,
     setRowClass(fn) { rowClass = fn; },
+    setRowTags(fn) { rowTags = fn; },
     setEmptyText(t) { emptyText = t || 'Nothing to show.'; },
     position: () => ({ index: selectedRow ? shown.indexOf(selectedRow) : -1, total: shown.length }),
     step(delta) {

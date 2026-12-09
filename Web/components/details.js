@@ -41,8 +41,8 @@ export function createDetails(host, { onNavigate, onClose, onStep, onWide } = {}
     if (onClose) onClose();
   }
 
-  function show({ pill, title, sub, chips = [], command, actions = [], links = [], rows = [], nav, pos }) {
-    current = { title, rows: [...rows], sections: [] };
+  function show({ pill, title, sub, chips = [], command, actions = [], links = [], rows = [], groups = [], nav, pos }) {
+    current = { title, rows: [...rows, ...groups.flatMap((g) => g.rows)], sections: [] };
     clear(host);
     host.hidden = false;
     host.classList.toggle('wide', wide);
@@ -84,6 +84,22 @@ export function createDetails(host, { onNavigate, onClose, onStep, onWide } = {}
     }
 
     const body = el('div', { class: 'dbody' });
+    // groups: [{ heading, rows }] titled lists; an empty value is left out rather than shown as '-'.
+    for (const g of groups) {
+      const filled = g.rows.filter((r) => text(r.value));
+      if (!filled.length) continue;
+      const dl = el('dl', { class: 'dl' });
+      for (const r of filled) dl.append(el('dt', { text: r.key }), el('dd', { class: r.mono ? 'mono' : '', text: text(r.value), title: r.title || '' }));
+      body.append(el('section', { class: 'dsec dsec-group' }, el('h4', { text: g.heading }), dl));
+    }
+    if (groups.length && !rows.length) {
+      const copyAll = el('button', { type: 'button', class: 'linkish', text: 'Copy all details' });
+      copyAll.addEventListener('click', async () => {
+        const lines = [current.title, ...current.rows.filter((r) => text(r.value)).map((r) => `${r.key}: ${text(r.value)}`)];
+        flash(copyAll, await copyText(lines.join('\n')));
+      });
+      body.append(el('section', { class: 'dsec dsec-details' }, el('p', { class: 'muted' }, copyAll)));
+    }
     if (rows.length) {
       const dl = el('dl', { class: 'dl' });
       for (const r of rows) {

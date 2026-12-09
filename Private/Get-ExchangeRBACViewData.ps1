@@ -407,7 +407,7 @@ function New-RBACGraphRow {
 function Get-RBACVisualizerModel {
     <#
     .SYNOPSIS
-        Graph model for the visualizer: an assignment, a user or a role.
+        Graph model for the visualizer: an assignment, a user, a role or an application.
     .DESCRIPTION
         Returns { kind, meta, nodes, edges }. Nodes carry their detail rows and an
         optional nav target ({ view, name, label }) for "Open in ..." links. Colours
@@ -418,7 +418,7 @@ function Get-RBACVisualizerModel {
     #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)] [ValidateSet('Assignment', 'User', 'Role')] [string]$Kind,
+        [Parameter(Mandatory = $true)] [ValidateSet('Assignment', 'User', 'Role', 'Application')] [string]$Kind,
         [Parameter(Mandatory = $true)] [string]$Name,
         [Parameter()] [object[]]$Assignments
     )
@@ -476,7 +476,8 @@ function Get-RBACVisualizerModel {
 
             $asgRows = @(New-RBACGraphRow 'Type' $a.RoleAssigneeType)
             if ($eac) { $asgRows += (New-RBACGraphRow 'EAC visibility' $eac) }
-            $nodes.Add((New-RBACGraphNode -Id 'assignee' -Type 'assignee' -Label "$($a.RoleAssignee)" -Sub "Who: $($a.RoleAssigneeType)" -Badge 'ASSIGNEE' `
+            $asgLabel = if ($a.AssigneeDisplayName) { "$($a.AssigneeDisplayName)" } else { "$($a.RoleAssignee)" }
+            $nodes.Add((New-RBACGraphNode -Id 'assignee' -Type 'assignee' -Label $asgLabel -Sub "Who: $($a.RoleAssigneeType)" -Badge 'ASSIGNEE' `
                         -Rows $asgRows -Tooltip "Assignee: $($a.RoleAssignee) ($($a.RoleAssigneeType))" `
                         -Nav @{ view = 'UserRights'; name = "$($a.RoleAssignee)"; label = 'Look up in User Rights' }))
 
@@ -507,6 +508,40 @@ function Get-RBACVisualizerModel {
                 $edges.Add([ordered]@{ source = 'hub'; target = "r$i"; kind = 'spoke'; group = '' })
             }
             $meta = [ordered]@{ title = $Name; roleCount = $rights.Count }
+        }
+        'Application' {
+            # One service principal: its roles round it, each role to its write scope,
+            # a scope shared by several roles drawn once.
+            $mine = @($Assignments | Where-Object {
+                    "$($_.RoleAssigneeType)" -eq 'ServicePrincipal' -and
+                    ("$($_.RoleAssignee)" -eq $Name -or "$($_.AssigneeDisplayName)" -eq $Name) })
+            if (-not $mine) { throw [System.Management.Automation.ItemNotFoundException]::new("No assignment for application '$Name'.") }
+            $appLabel = if ($mine[0].AssigneeDisplayName) { "$($mine[0].AssigneeDisplayName)" } else { $Name }
+            $nodes.Add((New-RBACGraphNode -Id 'hub' -Type 'hub' -Label $appLabel -Sub 'APPLICATION' -Badge 'APPLICATION' `
+                        -Tooltip "Application: $appLabel" `
+                        -Rows @((New-RBACGraphRow 'Object id' $mine[0].RoleAssignee), (New-RBACGraphRow 'Roles' $mine.Count))))
+            $scopeIds = @{}
+            for ($i = 0; $i -lt $mine.Count; $i++) {
+                $a = $mine[$i]
+                $write = Get-RBACScopeDisplay -Assignment $a -Which Write
+                $read = Get-RBACScopeDisplay -Assignment $a -Which Read
+                $nodes.Add((New-RBACGraphNode -Id "r$i" -Type 'role' -Label "$($a.Role)" -Sub 'What: Role' -Badge 'ROLE' -CmdletsRole "$($a.Role)" `
+                            -Tooltip "Assignment: $($a.Name)" `
+                            -Rows @((New-RBACGraphRow 'Assignment' $a.Name), (New-RBACGraphRow 'Write scope' $write), (New-RBACGraphRow 'Read scope' $read), (New-RBACGraphRow 'Enabled' $a.Enabled)) `
+                            -Nav @{ view = 'Assignments'; name = "$($a.Name)"; label = 'Open in Role Assignments' }))
+                $edges.Add([ordered]@{ source = 'hub'; target = "r$i"; kind = 'spoke'; group = '' })
+                if (-not $scopeIds.ContainsKey($write)) {
+                    $sid = "s$($scopeIds.Count)"
+                    $scopeIds[$write] = $sid
+                    $customWrite = Resolve-RBACScopeName -Assignment $a -Which Write
+                    $scopeNav = if ($customWrite) { @{ view = 'Scopes'; name = $customWrite; label = 'Open in Scopes' } } else { $null }
+                    $nodes.Add((New-RBACGraphNode -Id $sid -Type 'scope' -Label $write -Sub "Where. Read: $read" -Badge 'SCOPE' `
+                                -Rows @((New-RBACGraphRow 'Write scope' $write), (New-RBACGraphRow 'Read scope' $read)) `
+                                -Tooltip "Write scope: $write" -Nav $scopeNav))
+                }
+                $edges.Add([ordered]@{ source = "r$i"; target = $scopeIds[$write]; kind = 'spoke'; group = '' })
+            }
+            $meta = [ordered]@{ title = $appLabel; roleCount = $mine.Count }
         }
         'Role' {
             $entries = & $readEntries $Name
