@@ -54,9 +54,27 @@ Invoke-ExchangeRBACManager
 
 A single window opens. Click **Connect to Exchange Online** in the sidebar to authenticate; the tenant block then turns green and the active section loads its data.
 
+### Web UI (Windows, macOS, Linux)
+
+```powershell
+# Local web UI in your default browser (PowerShell 7.2 or later)
+Invoke-ExchangeRBACManager -Web
+
+# Try it without a tenant: fictitious contoso.com data, writes do nothing
+Invoke-ExchangeRBACManager -Demo
+```
+
+The web UI has the same views and actions as the desktop window. It runs a small server on `http://127.0.0.1` with a random port, for your session only. Nothing is reachable from another computer.
+
+- With no switch, Windows opens the desktop window and macOS or Linux open the web UI.
+- On macOS or Linux, sign-in opens in the browser. If it does not finish, tick **Device code sign-in** and connect again.
+- Press `Ctrl+C` in the console, or **Quit** in the page, to stop. This also disconnects Exchange Online.
+- If you reload or close the tab, press `L` in the console to open a new session.
+
 ### Requirements
 
-- Windows PowerShell 5.1 or PowerShell 7+
+- Windows PowerShell 5.1 or PowerShell 7+ for the desktop window (Windows only)
+- PowerShell 7.2+ for the web UI (Windows, macOS, Linux)
 - [`ExchangeOnlineManagement`](https://www.powershellgallery.com/packages/ExchangeOnlineManagement) (auto-installed on first launch if missing)
 - An Exchange Online tenant and an account with the appropriate Exchange RBAC role (at minimum **View-Only Organization Management** for read scenarios, **Organization Management** for write actions)
 
@@ -170,12 +188,12 @@ Because the list is local to the already-loaded session module, it loads instant
 
 ### 10. Audit Log
 
-Planned for a future release. Clicking the *Audit Log* section currently shows a "coming soon" notice. The implementation will call `Search-AdminAuditLog` over the last 7 / 30 / 90 days (limit imposed by Exchange Online) and surface recent admin changes (caller, cmdlet, target object, parameters).
+In the web UI, the *Audit Log* view calls `Search-AdminAuditLog` over the last 7, 30 or 90 days (500 results at most) and lists recent admin changes: caller, cmdlet, target object, parameters. In the desktop window it still shows a "coming soon" notice.
 
 Public commands
 ---------------
 
-- `Invoke-ExchangeRBACManager` - launches the GUI
+- `Invoke-ExchangeRBACManager` - launches the GUI (`-Web` for the browser UI, `-Demo` for fictitious data)
 - `Invoke-ExchangeRBACRelationship` - generates a standalone HTML diagram of role-group -> role -> assignment relationships (separate from the embedded Visualizer)
 
 Links

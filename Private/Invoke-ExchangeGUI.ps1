@@ -1189,7 +1189,7 @@ function Invoke-ExchangeGUI {
 
     # ---------------- Activity log ----------------
     # Per-session log file (best-effort) mirroring the on-screen Activity log drawer.
-    $script:GuiLogFile  = Join-Path $env:TEMP ("ExchangeRBACManager-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $script:GuiLogFile  = Join-Path ([System.IO.Path]::GetTempPath()) ("ExchangeRBACManager-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $script:GuiLogCount = 0
 
     function Write-GuiLog {

@@ -12,7 +12,7 @@ function Invoke-ExchangeRBACRelationship {
     $timestamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
     $randomSuffix = -join ((65..90) + (97..122) | Get-Random -Count 3 | ForEach-Object { [char]$_ })
     if (-not $OutputPath) {
-        $OutputPath = "$env:TEMP\$timestamp-$randomSuffix.html"
+        $OutputPath = Join-Path ([System.IO.Path]::GetTempPath()) "$timestamp-$randomSuffix.html"
     }
 
     # Create the output directory if needed
