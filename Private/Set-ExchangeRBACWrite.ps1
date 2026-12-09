@@ -95,10 +95,13 @@ function New-RBACRoleGroup {
 function Set-RBACRoleGroup {
     <#
     .SYNOPSIS
-    Update description and (optionally) members of an existing role group.
+    Update description, members and roles of an existing role group.
     The group's Name acts as the identity in Exchange Online and cannot be renamed
     via Set-RoleGroup, only its DisplayName/Description/membership can change.
     Pass -Members to overwrite the membership list (empty array clears it).
+    -AddRoles creates one assignment per role (New-ManagementRoleAssignment
+    -SecurityGroup <group> -Role <role>). -RemoveRoles removes the group's regular
+    assignment(s) of each role. Returns one step result per cmdlet.
     #>
     [CmdletBinding()]
     param(
@@ -106,6 +109,8 @@ function Set-RBACRoleGroup {
         [Parameter()]                   [string]$Description,
         [Parameter()]                   [string]$DisplayName,
         [Parameter()]                   [string[]]$Members,
+        [Parameter()]                   [string[]]$AddRoles,
+        [Parameter()]                   [string[]]$RemoveRoles,
         [Parameter()]                   [switch]$DryRun
     )
     $results = New-Object System.Collections.Generic.List[object]
@@ -120,6 +125,32 @@ function Set-RBACRoleGroup {
     if ($PSBoundParameters.ContainsKey('Members')) {
         $memberParams = @{ Identity = $Identity; Members = $Members; Confirm = $false }
         $results.Add((Invoke-RBACWrite -Cmdlet 'Update-RoleGroupMember' -Parameters $memberParams -DryRun:$DryRun))
+    }
+
+    foreach ($role in @($AddRoles | Where-Object { $_ })) {
+        $results.Add((Invoke-RBACWrite -Cmdlet 'New-ManagementRoleAssignment' -Parameters @{ SecurityGroup = $Identity; Role = "$role" } -DryRun:$DryRun))
+    }
+
+    foreach ($role in @($RemoveRoles | Where-Object { $_ })) {
+        # Reading the assignment names is a read, so it also runs in dry-run mode:
+        # the preview then shows the exact identities that would be removed.
+        try {
+            $found = @(Get-ManagementRoleAssignment -RoleAssignee $Identity -Role "$role" -Delegating:$false -ErrorAction Stop)
+        }
+        catch {
+            $results.Add([pscustomobject]@{ Preview = "Remove role '$role' from '$Identity'"; Result = $null; Executed = $false; Error = $_ })
+            continue
+        }
+        if ($found.Count -eq 0) {
+            $err = [System.Management.Automation.ErrorRecord]::new(
+                [System.ArgumentException]::new("Role group '$Identity' has no regular assignment of role '$role'."),
+                'RoleNotAssigned', [System.Management.Automation.ErrorCategory]::ObjectNotFound, $null)
+            $results.Add([pscustomobject]@{ Preview = "Remove role '$role' from '$Identity'"; Result = $null; Executed = $false; Error = $err })
+            continue
+        }
+        foreach ($assignment in $found) {
+            $results.Add((Invoke-RBACWrite -Cmdlet 'Remove-ManagementRoleAssignment' -Parameters @{ Identity = "$($assignment.Name)"; Confirm = $false } -DryRun:$DryRun))
+        }
     }
 
     return ,@($results.ToArray())
@@ -510,4 +541,105 @@ function Copy-RBACRoleGroup {
     }
 
     return (Invoke-RBACWrite -Cmdlet 'New-RoleGroup' -Parameters $params -DryRun:$DryRun)
+}
+
+function Update-RBACRole {
+    <#
+    .SYNOPSIS
+    Edit a custom role: description and cmdlet list, as one multi-step change.
+    .DESCRIPTION
+    Reads the current cmdlets, diffs them with -Cmdlets, then builds the steps:
+    Set-ManagementRole for a changed description, Add-ManagementRoleEntry for each
+    new cmdlet, Remove-ManagementRoleEntry for each dropped one. With -DryRun every
+    step is a preview. Without it the steps run in order and stop at the first
+    failure. Later steps are returned with Skipped = $true. Every step result is
+    returned, so a caller never reports success when one step failed.
+    .PARAMETER Cmdlets
+    The full wanted cmdlet list. Omit it to leave the cmdlets unchanged.
+    .PARAMETER CurrentCmdlets
+    Optional current list, to skip the read.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Identity,
+        [Parameter()]                   [AllowNull()] [string]$Description,
+        [Parameter()]                   [string[]]$Cmdlets,
+        [Parameter()]                   [string[]]$CurrentCmdlets,
+        [Parameter()]                   [switch]$DryRun
+    )
+
+    $planned = New-Object System.Collections.Generic.List[hashtable]
+    if ($PSBoundParameters.ContainsKey('Description') -and $null -ne $Description) {
+        $current = ''
+        try { $current = "$((Get-ManagementRole -Identity $Identity -ErrorAction Stop | Select-Object -First 1).Description)" } catch { $current = $null }
+        if ($null -eq $current -or $current -ne $Description) {
+            $planned.Add(@{ Cmdlet = 'Set-ManagementRole'; Parameters = @{ Identity = $Identity; Description = $Description } })
+        }
+    }
+    $added = @(); $removed = @()
+    if ($PSBoundParameters.ContainsKey('Cmdlets')) {
+        if (-not $PSBoundParameters.ContainsKey('CurrentCmdlets')) {
+            $CurrentCmdlets = @(Get-RBACRoleEntries -Role $Identity | ForEach-Object { ("$_" -split '\\')[-1] })
+        }
+        $wanted = @($Cmdlets | Where-Object { $_ } | ForEach-Object { "$_".Trim() } | Sort-Object -Unique)
+        $added = @($wanted | Where-Object { $CurrentCmdlets -notcontains $_ })
+        $removed = @($CurrentCmdlets | Where-Object { $wanted -notcontains $_ })
+        foreach ($c in $added) { $planned.Add(@{ Cmdlet = 'Add-ManagementRoleEntry'; Parameters = @{ Identity = "$Identity\$c" } }) }
+        foreach ($c in $removed) { $planned.Add(@{ Cmdlet = 'Remove-ManagementRoleEntry'; Parameters = @{ Identity = "$Identity\$c"; Confirm = $false } }) }
+    }
+
+    $steps = New-Object System.Collections.Generic.List[object]
+    $failed = $false
+    foreach ($p in $planned) {
+        if ($failed) {
+            $steps.Add([pscustomobject]@{
+                    Preview = (Format-RBACCmdletPreview -Cmdlet $p.Cmdlet -Parameters $p.Parameters)
+                    Result = $null; Executed = $false; Error = $null; Skipped = $true
+                })
+            continue
+        }
+        $r = Invoke-RBACWrite -Cmdlet $p.Cmdlet -Parameters $p.Parameters -DryRun:$DryRun
+        $r | Add-Member -NotePropertyName Skipped -NotePropertyValue $false -Force
+        $steps.Add($r)
+        if ($r.Error) { $failed = $true }
+    }
+    return [pscustomobject]@{
+        Identity = $Identity
+        Added    = $added
+        Removed  = $removed
+        Steps    = @($steps.ToArray())
+        Changed  = ($planned.Count -gt 0)
+    }
+}
+
+function Test-RBACProtectedObject {
+    <#
+    .SYNOPSIS
+    Return why an object must not be edited or deleted, or $null when it may.
+    .DESCRIPTION
+    Built-in role groups and built-in roles cannot be edited or deleted. Implicit
+    scopes cannot be edited or deleted. These rules used to live only in the WPF
+    GUI. Unknown names return $null so Exchange reports "not found" itself.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [ValidateSet('RoleGroup', 'Role', 'Scope')] [string]$Kind,
+        [Parameter(Mandatory = $true)] [string]$Name
+    )
+
+    switch ($Kind) {
+        'RoleGroup' {
+            $item = @(Get-RBACRoleGroups) | Where-Object { "$($_.Name)" -eq $Name } | Select-Object -First 1
+            if ($item -and "$($item.Origin)" -eq 'Built-in') { return "Built-in role group '$Name' cannot be edited or deleted." }
+        }
+        'Role' {
+            $item = @(Get-RBACRoles) | Where-Object { "$($_.Name)" -eq $Name } | Select-Object -First 1
+            if ($item -and "$($item.Origin)" -eq 'Built-in') { return "Built-in role '$Name' cannot be edited or deleted." }
+        }
+        'Scope' {
+            $item = @(Get-RBACManagementScopes) | Where-Object { "$($_.Name)" -eq $Name } | Select-Object -First 1
+            if ($item -and "$($item.ScopeRestrictionType)" -like '*Implicit*') { return "Implicit scope '$Name' cannot be edited or deleted." }
+        }
+    }
+    return $null
 }
