@@ -1,0 +1,449 @@
+function Get-RBACWebContentType {
+    <#
+    .SYNOPSIS
+        Return the Content-Type for a static file served by the web UI.
+    .DESCRIPTION
+        Maps a file extension to a MIME type. Unknown extensions return $null so the
+        caller refuses to serve them.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)] [string]$Path)
+
+    switch ([System.IO.Path]::GetExtension($Path).ToLowerInvariant()) {
+        '.html' { return 'text/html; charset=utf-8' }
+        '.js'   { return 'text/javascript; charset=utf-8' }
+        '.mjs'  { return 'text/javascript; charset=utf-8' }
+        '.css'  { return 'text/css; charset=utf-8' }
+        '.json' { return 'application/json; charset=utf-8' }
+        '.svg'  { return 'image/svg+xml' }
+        '.png'  { return 'image/png' }
+        '.ico'  { return 'image/x-icon' }
+        '.woff2' { return 'font/woff2' }
+        default { return $null }
+    }
+}
+
+function Resolve-RBACWebStaticPath {
+    <#
+    .SYNOPSIS
+        Map a request path to a file under the Web folder, or $null.
+    .DESCRIPTION
+        Refuses anything that could leave the root: encoded or plain '..', backslashes,
+        drive letters, NUL characters, hidden segments. The final full path must stay
+        under the root folder. '/' maps to index.html.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Root,
+        [Parameter(Mandatory = $true)] [AllowEmptyString()] [string]$RequestPath
+    )
+
+    $path = $RequestPath
+    try { $path = [System.Uri]::UnescapeDataString($path) } catch { return $null }
+    if ([string]::IsNullOrEmpty($path) -or $path -eq '/') { $path = '/index.html' }
+    if ($path -match '[\\:\x00]') { return $null }
+    $segments = @($path.TrimStart('/') -split '/')
+    foreach ($segment in $segments) {
+        if ($segment -eq '' -or $segment -eq '.' -or $segment -eq '..' -or $segment.StartsWith('.')) { return $null }
+    }
+
+    $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd([System.IO.Path]::DirectorySeparatorChar)
+    $candidate = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine([string[]](@($rootFull) + $segments)))
+    $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+    if (-not $candidate.StartsWith($rootFull + [System.IO.Path]::DirectorySeparatorChar, $comparison)) { return $null }
+    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $null }
+    if (-not (Get-RBACWebContentType -Path $candidate)) { return $null }
+    return $candidate
+}
+
+function New-RBACWebToken {
+    <#
+    .SYNOPSIS
+        Generate a random session token (32 bytes, URL-safe base64).
+    #>
+    [CmdletBinding()]
+    param()
+
+    $bytes = [byte[]]::new(32)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return ([Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_'))
+}
+
+function Test-RBACWebToken {
+    <#
+    .SYNOPSIS
+        Compare a presented token with the session token in constant time.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Expected,
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Presented
+    )
+
+    if ([string]::IsNullOrEmpty($Presented)) { return $false }
+    $a = [System.Text.Encoding]::UTF8.GetBytes($Expected)
+    $b = [System.Text.Encoding]::UTF8.GetBytes($Presented)
+    if ($a.Length -ne $b.Length) { return $false }
+    return [System.Security.Cryptography.CryptographicOperations]::FixedTimeEquals($a, $b)
+}
+
+function Test-RBACWebRequest {
+    <#
+    .SYNOPSIS
+        Decide whether a request may be served.
+    .DESCRIPTION
+        Pure function used by the request loop and by the tests. Checks, in order:
+        - Host header is exactly one of the allowed hosts (blocks DNS rebinding).
+        - Origin, when present, is the server origin. It is required on any request
+          that writes (POST, PATCH, PUT, DELETE).
+        - API requests carry the session token in X-RBAC-Token.
+        - API requests with a body are application/json (forces a CORS preflight
+          from any other origin).
+        Returns @{ Allowed; Status; Message }.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Method,
+        [Parameter(Mandatory = $true)] [string]$Path,
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$HostHeader,
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Origin,
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Token,
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$ContentType,
+        [Parameter(Mandatory = $true)] [string[]]$AllowedHosts,
+        [Parameter(Mandatory = $true)] [string]$ExpectedToken
+    )
+
+    $deny = { param($status, $message) @{ Allowed = $false; Status = $status; Message = $message } }
+
+    if ([string]::IsNullOrEmpty($HostHeader) -or ($AllowedHosts -notcontains $HostHeader.ToLowerInvariant())) {
+        return (& $deny 403 'Host not allowed.')
+    }
+
+    $writes = @('POST', 'PATCH', 'PUT', 'DELETE') -contains $Method.ToUpperInvariant()
+    $allowedOrigins = @($AllowedHosts | ForEach-Object { "http://$_" })
+    if (-not [string]::IsNullOrEmpty($Origin)) {
+        if ($allowedOrigins -notcontains $Origin.ToLowerInvariant()) { return (& $deny 403 'Origin not allowed.') }
+    }
+    elseif ($writes) {
+        return (& $deny 403 'Origin header required.')
+    }
+
+    if ($Path.StartsWith('/api/', [System.StringComparison]::Ordinal) -or $Path -eq '/api') {
+        if (-not (Test-RBACWebToken -Expected $ExpectedToken -Presented $Token)) {
+            return (& $deny 401 'Missing or invalid token.')
+        }
+        if (@('POST', 'PATCH', 'PUT') -contains $Method.ToUpperInvariant()) {
+            if ([string]::IsNullOrEmpty($ContentType) -or -not $ContentType.ToLowerInvariant().StartsWith('application/json')) {
+                return (& $deny 400 'Content-Type must be application/json.')
+            }
+        }
+    }
+    elseif ($Method.ToUpperInvariant() -ne 'GET' -and $Method.ToUpperInvariant() -ne 'HEAD') {
+        return (& $deny 405 'Method not allowed.')
+    }
+
+    return @{ Allowed = $true; Status = 200; Message = '' }
+}
+
+function Get-RBACWebSecurityHeaders {
+    <#
+    .SYNOPSIS
+        Security headers sent on every response.
+    .DESCRIPTION
+        Strict CSP with default-src 'self'. Images also allow data: and blob: so the
+        browser can turn the visualizer SVG into a PNG for download. No inline script,
+        no inline style element, no CDN.
+    #>
+    [CmdletBinding()]
+    param()
+
+    return [ordered]@{
+        'Content-Security-Policy' = "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+        'X-Content-Type-Options'  = 'nosniff'
+        'Referrer-Policy'         = 'no-referrer'
+        'X-Frame-Options'         = 'DENY'
+        'Cross-Origin-Opener-Policy'   = 'same-origin'
+        'Cross-Origin-Resource-Policy' = 'same-origin'
+    }
+}
+
+function Send-RBACWebResponse {
+    <#
+    .SYNOPSIS
+        Write a response with the security headers and close it.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] $Response,
+        [Parameter(Mandatory = $true)] [int]$Status,
+        [Parameter(Mandatory = $true)] [string]$ContentType,
+        [Parameter()] [byte[]]$Body = [byte[]]::new(0),
+        [Parameter()] [switch]$NoStore
+    )
+
+    try {
+        $Response.StatusCode = $Status
+        $Response.ContentType = $ContentType
+        foreach ($h in (Get-RBACWebSecurityHeaders).GetEnumerator()) { $Response.Headers[$h.Key] = $h.Value }
+        $Response.Headers['Cache-Control'] = if ($NoStore) { 'no-store' } else { 'no-cache' }
+        $Response.ContentLength64 = $Body.Length
+        if ($Body.Length -gt 0) { $Response.OutputStream.Write($Body, 0, $Body.Length) }
+    }
+    finally {
+        try { $Response.OutputStream.Close() } catch { }
+        try { $Response.Close() } catch { }
+    }
+}
+
+function ConvertTo-RBACWebJsonBytes {
+    <#
+    .SYNOPSIS
+        Serialise an object to UTF-8 JSON bytes (dates in ISO 8601).
+    #>
+    [CmdletBinding()]
+    param([Parameter()] [AllowNull()] $InputObject)
+
+    $json = if ($null -eq $InputObject) { 'null' } else { ConvertTo-Json -InputObject $InputObject -Depth 12 -Compress }
+    return [System.Text.Encoding]::UTF8.GetBytes($json)
+}
+
+function Send-RBACWebJson {
+    <#
+    .SYNOPSIS
+        Send a JSON body with Cache-Control no-store.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] $Response,
+        [Parameter()] [int]$Status = 200,
+        [Parameter()] [AllowNull()] $Data
+    )
+    Send-RBACWebResponse -Response $Response -Status $Status -ContentType 'application/json; charset=utf-8' -Body (ConvertTo-RBACWebJsonBytes -InputObject $Data) -NoStore
+}
+
+function Send-RBACWebError {
+    <#
+    .SYNOPSIS
+        Send { "error": { "message": "...", "detail": "..." } }.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] $Response,
+        [Parameter(Mandatory = $true)] [int]$Status,
+        [Parameter(Mandatory = $true)] [string]$Message,
+        [Parameter()] [string]$Detail = ''
+    )
+    Send-RBACWebJson -Response $Response -Status $Status -Data @{ error = @{ message = $Message; detail = $Detail } }
+}
+
+function Read-RBACWebBody {
+    <#
+    .SYNOPSIS
+        Read a JSON request body (1 MB at most) into a hashtable.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)] $Request)
+
+    if (-not $Request.HasEntityBody) { return @{} }
+    if ($Request.ContentLength64 -gt 1MB) { throw [System.ArgumentException]::new('Request body too large.') }
+    $reader = [System.IO.StreamReader]::new($Request.InputStream, [System.Text.Encoding]::UTF8)
+    try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    if ($text.Length -gt 1MB) { throw [System.ArgumentException]::new('Request body too large.') }
+    if ([string]::IsNullOrWhiteSpace($text)) { return @{} }
+    try { return (ConvertFrom-Json -InputObject $text -AsHashtable -ErrorAction Stop) }
+    catch { throw [System.ArgumentException]::new('Request body is not valid JSON.') }
+}
+
+function Open-RBACWebBrowser {
+    <#
+    .SYNOPSIS
+        Open the default browser on a URL (Windows, macOS, Linux).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)] [string]$Url)
+
+    try {
+        if ($IsMacOS) { Start-Process -FilePath 'open' -ArgumentList $Url }
+        elseif ($IsLinux) { Start-Process -FilePath 'xdg-open' -ArgumentList $Url }
+        else { Start-Process -FilePath $Url }
+    }
+    catch {
+        Write-Warning "Could not open the browser. Open this address yourself: $Url"
+    }
+}
+
+function Start-RBACWebListener {
+    <#
+    .SYNOPSIS
+        Start an HttpListener on a random free loopback port.
+    .DESCRIPTION
+        Tries random ports in the dynamic range. Binds to http://127.0.0.1:<port>/
+        only. On Windows, if http.sys refuses that prefix for a standard user, it
+        falls back to http://localhost:<port>/ (still loopback only, no URL
+        reservation needed). Returns @{ Listener; Port; Hosts; BaseUrl }.
+    #>
+    [CmdletBinding()]
+    param([Parameter()] [int]$Port = 0)
+
+    $lastError = $null
+    for ($i = 0; $i -lt 25; $i++) {
+        $candidate = if ($Port -gt 0) { $Port } else { Get-Random -Minimum 49152 -Maximum 65535 }
+        foreach ($hostName in @('127.0.0.1', 'localhost')) {
+            $listener = [System.Net.HttpListener]::new()
+            $listener.Prefixes.Add("http://${hostName}:$candidate/")
+            try {
+                $listener.Start()
+                return @{
+                    Listener = $listener
+                    Port     = $candidate
+                    Hosts    = @("${hostName}:$candidate")
+                    BaseUrl  = "http://${hostName}:$candidate/"
+                }
+            }
+            catch {
+                $lastError = $_
+                try { $listener.Close() } catch { }
+                # Only fall back to 'localhost' on an access error (http.sys URL ACL).
+                if ("$($_.Exception.Message)" -notmatch 'denied|refus') { break }
+            }
+        }
+        if ($Port -gt 0) { break }
+    }
+    throw "Could not start the local web server: $($lastError.Exception.Message)"
+}
+
+function Invoke-RBACWebRequest {
+    <#
+    .SYNOPSIS
+        Handle one HttpListener context: checks, static files or API, logging.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] $Context,
+        [Parameter(Mandatory = $true)] [hashtable]$Server
+    )
+
+    $request = $Context.Request
+    $response = $Context.Response
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $path = $request.Url.AbsolutePath
+    $status = 500
+    try {
+        $check = Test-RBACWebRequest -Method $request.HttpMethod -Path $path `
+            -HostHeader $request.Headers['Host'] -Origin $request.Headers['Origin'] `
+            -Token $request.Headers['X-RBAC-Token'] -ContentType $request.ContentType `
+            -AllowedHosts $Server.Hosts -ExpectedToken $Server.Token
+        if (-not $check.Allowed) {
+            $status = $check.Status
+            Send-RBACWebError -Response $response -Status $status -Message $check.Message
+            return
+        }
+
+        if ($path.StartsWith('/api/', [System.StringComparison]::Ordinal)) {
+            $result = Invoke-RBACWebRoute -Request $request -Server $Server
+            $status = $result.Status
+            Send-RBACWebJson -Response $response -Status $status -Data $result.Body
+            return
+        }
+
+        $file = Resolve-RBACWebStaticPath -Root $Server.WebRoot -RequestPath $path
+        if (-not $file) {
+            $status = 404
+            Send-RBACWebError -Response $response -Status 404 -Message 'Not found.'
+            return
+        }
+        $status = 200
+        $bytes = if ($request.HttpMethod -eq 'HEAD') { [byte[]]::new(0) } else { [System.IO.File]::ReadAllBytes($file) }
+        Send-RBACWebResponse -Response $response -Status 200 -ContentType (Get-RBACWebContentType -Path $file) -Body $bytes
+    }
+    catch {
+        $status = 500
+        try { Send-RBACWebError -Response $response -Status 500 -Message 'Internal server error.' -Detail "$($_.Exception.Message)" } catch { }
+    }
+    finally {
+        $watch.Stop()
+        # Never log the query string: the first page load carries the token.
+        Write-Host ('{0} {1,-6} {2} {3} ({4} ms)' -f (Get-Date -Format 'HH:mm:ss'), $request.HttpMethod, $path, $status, $watch.ElapsedMilliseconds)
+    }
+}
+
+function Start-RBACWebServer {
+    <#
+    .SYNOPSIS
+        Run the local web UI server until shutdown or Ctrl+C.
+    .DESCRIPTION
+        Binds an HttpListener to a random loopback port, generates a session token and
+        opens the default browser on http://127.0.0.1:<port>/?token=<token>. Requests
+        run one at a time in this runspace, so the Exchange Online session created by
+        Connect-ExchangeOnline stays usable. Static files come from the module's Web
+        folder. Stops on POST /api/shutdown or Ctrl+C, then closes the listener and
+        disconnects Exchange Online.
+    .PARAMETER Port
+        Fixed port. Default is a random free port.
+    .PARAMETER NoBrowser
+        Do not open the browser (tests and headless use).
+    .PARAMETER InfoFile
+        Write { port, token, url } to this file once listening (tests only).
+    .PARAMETER Demo
+        Serve fictitious data from Data/DemoData.json. No tenant connection.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()] [int]$Port = 0,
+        [Parameter()] [switch]$NoBrowser,
+        [Parameter()] [string]$InfoFile,
+        [Parameter()] [switch]$Demo
+    )
+
+    $moduleRoot = Split-Path -Path $PSScriptRoot -Parent
+    $bound = Start-RBACWebListener -Port $Port
+    $server = @{
+        Listener  = $bound.Listener
+        Port      = $bound.Port
+        Hosts     = $bound.Hosts
+        BaseUrl   = $bound.BaseUrl
+        Token     = New-RBACWebToken
+        WebRoot   = Join-Path -Path $moduleRoot -ChildPath 'Web'
+        Running   = $true
+        Demo      = [bool]$Demo
+        Cache     = @{}
+    }
+    $script:RBACWebServer = $server
+
+    try {
+        if ($Demo -and (Get-Command -Name Enable-RBACDemoMode -ErrorAction SilentlyContinue)) {
+            Enable-RBACDemoMode -ModuleRoot $moduleRoot
+        }
+        $launchUrl = "$($server.BaseUrl)?token=$($server.Token)"
+        if ($InfoFile) {
+            $info = @{ port = $server.Port; token = $server.Token; url = $launchUrl } | ConvertTo-Json -Compress
+            [System.IO.File]::WriteAllText($InfoFile, $info, [System.Text.UTF8Encoding]::new($false))
+            if (-not $IsWindows) { try { & chmod 600 $InfoFile } catch { } }
+        }
+        Write-Host "Exchange RBAC Manager web UI listening on $($server.BaseUrl)$(if ($Demo) { ' (demo mode)' })"
+        Write-Host 'Press Ctrl+C here, or use Quit in the page, to stop.'
+        if (-not $NoBrowser) { Open-RBACWebBrowser -Url $launchUrl }
+
+        while ($server.Running -and $server.Listener.IsListening) {
+            $task = $server.Listener.GetContextAsync()
+            # Short waits keep Ctrl+C responsive: the pipeline stops between statements.
+            while (-not $task.AsyncWaitHandle.WaitOne(250)) { }
+            if ($task.IsFaulted) { continue }
+            Invoke-RBACWebRequest -Context $task.Result -Server $server
+        }
+    }
+    finally {
+        try { $server.Listener.Stop() } catch { }
+        try { $server.Listener.Close() } catch { }
+        if ($server.Demo) {
+            if (Get-Command -Name Disable-RBACDemoMode -ErrorAction SilentlyContinue) { Disable-RBACDemoMode }
+        }
+        elseif (Test-RBACExchangeConnection) {
+            try { $null = Disconnect-RBACExchange; Write-Host 'Disconnected from Exchange Online.' } catch { }
+        }
+        if ($InfoFile -and (Test-Path -LiteralPath $InfoFile)) { Remove-Item -LiteralPath $InfoFile -Force -ErrorAction SilentlyContinue }
+        $script:RBACWebServer = $null
+        Write-Host 'Web UI stopped.'
+    }
+}
