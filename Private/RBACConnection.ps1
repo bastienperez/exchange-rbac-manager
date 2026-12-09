@@ -8,13 +8,23 @@ function Connect-RBACExchangeOnline {
         Connect-RBACExchangeOnline
     .EXAMPLE
         Connect-RBACExchangeOnline -DisableWAM
+    .EXAMPLE
+        Connect-RBACExchangeOnline -Device
     #>
     [CmdletBinding()]
     param(
-        [switch]$DisableWAM
+        [switch]$DisableWAM,
+        # Device code flow. Fallback on macOS and Linux when the browser flow fails.
+        [switch]$Device
     )
 
     try {
+        if ($Device) {
+            Write-Verbose 'Connecting to Exchange Online with the device code flow.'
+            Connect-ExchangeOnline -ShowBanner:$false -Device -ErrorAction Stop
+            $Global:RBACExchangeConnectionType = 'Exchange Online'
+            return $true
+        }
         # Beginning in Exchange Online PowerShell module version 3.7.0, Microsoft enabled Web
         # Account Manager (WAM) as the default authentication broker. We pass -DisableWAM
         # straight through; on EOM < 3.7.0 the parameter doesn't exist and the user sees an

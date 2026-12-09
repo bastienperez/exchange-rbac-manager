@@ -1,0 +1,527 @@
+# Read functions that used to live only in the WPF GUI (Invoke-ExchangeGUI.ps1).
+# They back the web API and stay usable from the CLI. No UI code here.
+
+$script:RBACVerbToGroup = @{
+    'Get' = 'Read'; 'Find' = 'Read'; 'Search' = 'Read'; 'Test' = 'Read'; 'Measure' = 'Read'
+    'Set' = 'Modify'; 'Update' = 'Modify'; 'Edit' = 'Modify'; 'Sync' = 'Modify'
+    'Remove' = 'Destructive'; 'Disable' = 'Destructive'; 'Stop' = 'Destructive'; 'Clear' = 'Destructive'
+    'New' = 'Create'; 'Add' = 'Create'; 'Enable' = 'Create'; 'Start' = 'Create'; 'Install' = 'Create'
+}
+$script:RBACGroupOrder = @{ Read = 0; Modify = 1; Destructive = 2; Create = 3; Other = 4 }
+$script:RBACScopeNameCache = @{}
+$script:RBACWriteScopeMap = $null
+$script:RBACCommandNames = $null
+$script:RBACEacDirectNote = 'Direct assignment: not listed in the Exchange admin center (Roles > Admin roles shows role groups only). Visible via Get-ManagementRoleAssignment.'
+
+function Get-RBACConnectionState {
+    <#
+    .SYNOPSIS
+        Connection state for the UI: connected flag, tenant label, versions, platform.
+    .DESCRIPTION
+        The tenant label is the first non-empty value of Organization,
+        UserPrincipalName, TenantId and ConnectionUri from Get-ConnectionInformation,
+        as in the WPF sidebar.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $connected = [bool](Test-RBACExchangeConnection)
+    $tenant = ''
+    if ($connected) {
+        try {
+            $info = Get-ConnectionInformation -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($info) {
+                foreach ($prop in 'Organization', 'UserPrincipalName', 'TenantId', 'ConnectionUri') {
+                    $val = "$($info.$prop)".Trim()
+                    if ($val) { $tenant = $val; break }
+                }
+            }
+        }
+        catch { }
+        if (-not $tenant) { $tenant = 'Exchange Online' }
+    }
+    $modVer = Get-RBACModuleVersion
+    $exoVer = (Get-Module -Name 'ExchangeOnlineManagement' -ListAvailable -ErrorAction SilentlyContinue |
+            Sort-Object Version -Descending | Select-Object -First 1).Version
+    $platform = if ($IsMacOS) { 'macos' } elseif ($IsLinux) { 'linux' } else { 'windows' }
+    return [ordered]@{
+        connected     = $connected
+        tenant        = $tenant
+        moduleVersion = if ($modVer) { "$modVer" } else { '' }
+        exoVersion    = if ($exoVer) { "$exoVer" } else { '' }
+        platform      = $platform
+    }
+}
+
+function Clear-RBACViewCache {
+    <#
+    .SYNOPSIS
+        Forget the session caches (scope names, scope map, cmdlet names).
+    .DESCRIPTION
+        Call on disconnect, so a reconnect to another tenant starts clean.
+    #>
+    [CmdletBinding()]
+    param()
+    $script:RBACScopeNameCache = @{}
+    $script:RBACWriteScopeMap = $null
+    $script:RBACCommandNames = $null
+}
+
+function ConvertTo-RBACFilterString {
+    <#
+    .SYNOPSIS
+        Flatten a possibly multi-valued RecipientFilter into one OPATH string.
+    #>
+    [CmdletBinding()]
+    param([Parameter()] [AllowNull()] $RawFilter)
+
+    if ($null -eq $RawFilter) { return '' }
+    if ($RawFilter -is [string]) { return $RawFilter.Trim() }
+    if ($RawFilter -is [System.Collections.IEnumerable]) {
+        $parts = foreach ($p in $RawFilter) { $t = "$p".Trim(); if ($t) { "($t)" } }
+        return ((@($parts) -join ' -or ').Trim())
+    }
+    return ([string]$RawFilter).Trim()
+}
+
+function Get-RBACScopeMembers {
+    <#
+    .SYNOPSIS
+        Preview the recipients a management scope matches (capped).
+    .DESCRIPTION
+        Reads the scope, then runs Get-Recipient with its filter and root. Capped at
+        -Cap recipients (500 by default, as in the GUI) so large tenants stay fast.
+    .PARAMETER Name
+        Management scope name.
+    .PARAMETER Cap
+        Maximum number of recipients to read.
+    .EXAMPLE
+        Get-RBACScopeMembers -Name 'Sales recipients'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Name,
+        [Parameter()] [ValidateRange(1, 5000)] [int]$Cap = 500
+    )
+
+    $scope = Get-ManagementScope -Identity $Name -ErrorAction Stop
+    $filter = ConvertTo-RBACFilterString -RawFilter $scope.RecipientFilter
+    $root = "$($scope.RecipientRoot)".Trim()
+    $recipients = @()
+    if ($filter -or $root) {
+        $recipientArgs = @{ ResultSize = $Cap; ErrorAction = 'Stop' }
+        if ($filter) { $recipientArgs.RecipientPreviewFilter = $filter }
+        if ($root) { $recipientArgs.OrganizationalUnit = $root }
+        $recipients = @(Get-Recipient @recipientArgs | ForEach-Object {
+                [PSCustomObject][ordered]@{
+                    Name                 = "$($_.Name)"
+                    RecipientTypeDetails = "$($_.RecipientTypeDetails)"
+                    PrimarySmtpAddress   = "$($_.PrimarySmtpAddress)"
+                    OrganizationalUnit   = "$($_.OrganizationalUnit)"
+                }
+            })
+    }
+    return [PSCustomObject][ordered]@{
+        Name            = "$($scope.Name)"
+        RecipientRoot   = $root
+        RecipientFilter = $filter
+        Resolvable      = [bool]($filter -or $root)
+        Recipients      = $recipients
+        Truncated       = ($recipients.Count -ge $Cap)
+        Cap             = $Cap
+    }
+}
+
+function Get-RBACRelatedAssignments {
+    <#
+    .SYNOPSIS
+        Role assignments related to a role, a role group or a management scope.
+    .DESCRIPTION
+        Role: assignments of that role. RoleGroup: assignments whose assignee is the
+        group. Scope: assignments that reference the scope as custom read or write
+        scope or in the resolved scope text, plus the AutoManaged assignments found by
+        Get-ManagementRoleAssignment -CustomRecipientWriteScope. Each row gets a
+        Usage of 'read' or 'write' for scopes.
+    .EXAMPLE
+        Get-RBACRelatedAssignments -Kind Scope -Name 'Sales recipients'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [ValidateSet('Role', 'RoleGroup', 'Scope')] [string]$Kind,
+        [Parameter(Mandatory = $true)] [string]$Name,
+        [Parameter()] [object[]]$Assignments
+    )
+
+    if (-not $Assignments) { $Assignments = @(Get-RBACRoleAssignments) }
+    $all = @($Assignments)
+    $n = $Name.Trim()
+    switch ($Kind) {
+        'Role' { return @($all | Where-Object { "$($_.Role)" -eq $n }) }
+        'RoleGroup' {
+            return @($all | Where-Object { "$($_.RoleAssigneeType)" -eq 'RoleGroup' -and "$($_.RoleAssignee)" -eq $n })
+        }
+        'Scope' {
+            $related = [System.Collections.Generic.List[object]]::new()
+            $seen = @{}
+            foreach ($a in $all) {
+                if ("$($a.CustomRecipientReadScope)" -eq $n -or "$($a.CustomRecipientWriteScope)" -eq $n -or
+                    "$($a.RecipientReadScope)".Contains($n) -or "$($a.RecipientWriteScope)".Contains($n)) {
+                    $related.Add($a); $seen["$($a.Name)"] = $true
+                }
+            }
+            try {
+                $governed = @(Get-ManagementRoleAssignment -CustomRecipientWriteScope $n -ErrorAction Stop | ForEach-Object { "$($_.Name)" })
+                foreach ($a in $all) {
+                    if (($governed -contains "$($a.Name)") -and -not $seen.ContainsKey("$($a.Name)")) {
+                        $related.Add($a); $seen["$($a.Name)"] = $true
+                    }
+                }
+            }
+            catch { Write-Verbose "Reverse scope lookup failed for '$n': $($_.Exception.Message)" }
+            return @($related | ForEach-Object {
+                    $usage = if ("$($_.CustomRecipientReadScope)" -eq $n) { 'read' } else { 'write' }
+                    $_ | Select-Object *, @{ Name = 'Usage'; Expression = { $usage } }
+                } | Sort-Object Name)
+        }
+    }
+}
+
+function Get-RBACClassifiedRoleEntries {
+    <#
+    .SYNOPSIS
+        A role's cmdlets tagged with their verb group (Read, Modify, Destructive, Create, Other).
+    .DESCRIPTION
+        Sorted by group, verb, then name. Same classification as the WPF visualizer.
+    .EXAMPLE
+        Get-RBACClassifiedRoleEntries -Role 'Mail Recipients'
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)] [string]$Role)
+
+    $names = @(Get-RBACRoleEntries -Role $Role)
+    $rows = foreach ($full in $names) {
+        $short = ("$full" -split '\\')[-1]
+        $verb = ($short -split '-', 2)[0]
+        $group = $script:RBACVerbToGroup[$verb]
+        if (-not $group) { $group = 'Other' }
+        [PSCustomObject][ordered]@{
+            Name       = "$full"
+            ShortName  = $short
+            Verb       = $verb
+            Group      = $group
+            GroupOrder = $script:RBACGroupOrder[$group]
+        }
+    }
+    return @($rows | Sort-Object GroupOrder, Verb, ShortName)
+}
+
+function Get-RBACScopeName {
+    <#
+    .SYNOPSIS
+        Custom scope name carried by an assignment object, or ''.
+    .DESCRIPTION
+        Tries Custom*Scope, then *ScopeDetails.Name or ScopeName, then the
+        'Custom: <name> (Filter: ...)' text written by Get-RBACRoleAssignments.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] $Assignment,
+        [Parameter()] [ValidateSet('Write', 'Read')] [string]$Which = 'Write'
+    )
+
+    if ($Which -eq 'Write') {
+        $custom = "$($Assignment.CustomRecipientWriteScope)".Trim(); $details = $Assignment.WriteScopeDetails; $fallback = "$($Assignment.RecipientWriteScope)".Trim()
+    }
+    else {
+        $custom = "$($Assignment.CustomRecipientReadScope)".Trim(); $details = $Assignment.ReadScopeDetails; $fallback = "$($Assignment.RecipientReadScope)".Trim()
+    }
+    if ($custom) { return $custom }
+    if ($details) {
+        foreach ($prop in 'Name', 'ScopeName') {
+            if ($details.PSObject.Properties.Match($prop).Count -gt 0) {
+                $dn = "$($details.$prop)".Trim()
+                if ($dn) { return $dn }
+            }
+        }
+    }
+    $m = [regex]::Match($fallback, '^Custom:\s*(.+?)(?:\s*\(Filter:.*)?$')
+    if ($m.Success) { return $m.Groups[1].Value.Trim() }
+    return ''
+}
+
+function Get-RBACWriteScopeMap {
+    <#
+    .SYNOPSIS
+        Map 'assignment name (lower)' to custom write scope name, built once per session.
+    .DESCRIPTION
+        One Get-ManagementRoleAssignment -CustomRecipientWriteScope call per
+        non-default scope. The only reliable link for AutoManaged assignments.
+    #>
+    [CmdletBinding()]
+    param()
+
+    if ($null -ne $script:RBACWriteScopeMap) { return $script:RBACWriteScopeMap }
+    $map = @{}
+    try {
+        foreach ($s in @(Get-ManagementScope -ErrorAction Stop | Where-Object { -not $_.Default })) {
+            try {
+                foreach ($u in @(Get-ManagementRoleAssignment -CustomRecipientWriteScope $s.Name -ErrorAction Stop)) {
+                    $k = "$($u.Name)".Trim().ToLowerInvariant()
+                    if ($k) { $map[$k] = "$($s.Name)" }
+                }
+            }
+            catch { }
+        }
+    }
+    catch { }
+    $script:RBACWriteScopeMap = $map
+    return $map
+}
+
+function Resolve-RBACScopeName {
+    <#
+    .SYNOPSIS
+        Resolve the custom scope name of an assignment, with Exchange lookups if needed.
+    .DESCRIPTION
+        Object first, then the assignment re-read by identity, then (write side) the
+        reverse scope map. Cached per assignment and side for the session.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] $Assignment,
+        [Parameter()] [ValidateSet('Write', 'Read')] [string]$Which = 'Write'
+    )
+
+    $name = Get-RBACScopeName -Assignment $Assignment -Which $Which
+    if ($name) { return $name }
+    $key = "$($Assignment.Name)|$Which"
+    if ($script:RBACScopeNameCache.ContainsKey($key)) { return $script:RBACScopeNameCache[$key] }
+
+    $resolved = ''
+    $type = if ($Which -eq 'Write') { "$($Assignment.RecipientWriteScope)" } else { "$($Assignment.RecipientReadScope)" }
+    if ($type -match 'Custom' -and $Assignment.Name) {
+        try {
+            $full = Get-ManagementRoleAssignment -Identity $Assignment.Name -ErrorAction Stop | Select-Object -First 1
+            if ($full) { $resolved = Get-RBACScopeName -Assignment $full -Which $Which }
+        }
+        catch { $resolved = '' }
+        if (-not $resolved -and $Which -eq 'Write') {
+            $map = Get-RBACWriteScopeMap
+            $mk = "$($Assignment.Name)".Trim().ToLowerInvariant()
+            if ($map.ContainsKey($mk)) { $resolved = $map[$mk] }
+        }
+    }
+    $script:RBACScopeNameCache[$key] = $resolved
+    return $resolved
+}
+
+function Get-RBACScopeDisplay {
+    <#
+    .SYNOPSIS
+        Scope label for a node: the resolved name, else the scope type, else Organization.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] $Assignment,
+        [Parameter()] [ValidateSet('Write', 'Read')] [string]$Which = 'Write'
+    )
+    $name = Resolve-RBACScopeName -Assignment $Assignment -Which $Which
+    if ($name) { return $name }
+    $fallback = if ($Which -eq 'Write') { "$($Assignment.RecipientWriteScope)" } else { "$($Assignment.RecipientReadScope)" }
+    $fallback = $fallback.Trim()
+    if (-not $fallback) { return 'Organization' }
+    return $fallback
+}
+
+function Get-RBACCommandSuggestions {
+    <#
+    .SYNOPSIS
+        Cmdlet names for the Command Lookup typeahead.
+    .DESCRIPTION
+        Names come from the session cmdlets (in-memory, built once per session).
+        Ranking: starts-with first, then contains. Needs at least 2 characters.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [AllowEmptyString()] [string]$Query,
+        [Parameter()] [int]$Max = 30
+    )
+
+    $q = $Query.Trim().ToLowerInvariant()
+    if ($q.Length -lt 2) { return @() }
+    if ($null -eq $script:RBACCommandNames) {
+        $script:RBACCommandNames = @(Get-RBACSessionCmdlets | ForEach-Object { "$($_.Name)" } | Sort-Object -Unique)
+    }
+    $starts = [System.Collections.Generic.List[string]]::new()
+    $contains = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in $script:RBACCommandNames) {
+        $low = $name.ToLowerInvariant()
+        if ($low.StartsWith($q)) { $starts.Add($name) }
+        elseif ($low.Contains($q)) { $contains.Add($name) }
+    }
+    return @(@($starts) + @($contains) | Select-Object -First $Max)
+}
+
+function New-RBACGraphNode {
+    <#
+    .SYNOPSIS
+        Build one node of a visualizer model.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Id,
+        [Parameter(Mandatory = $true)] [string]$Type,
+        [Parameter()] [AllowEmptyString()] [string]$Label = '',
+        [Parameter()] [AllowEmptyString()] [string]$Sub = '',
+        [Parameter()] [AllowEmptyString()] [string]$Group = '',
+        [Parameter()] [AllowEmptyString()] [string]$Badge = '',
+        [Parameter()] [AllowEmptyString()] [string]$Tooltip = '',
+        [Parameter()] [object[]]$Rows = @(),
+        [Parameter()] [AllowNull()] $Nav = $null,
+        [Parameter()] [AllowEmptyString()] [string]$CmdletsRole = ''
+    )
+    return [ordered]@{
+        id = $Id; type = $Type; label = $Label; sub = $Sub; group = $Group; badge = $Badge
+        tooltip = $Tooltip; rows = @($Rows); nav = $Nav; cmdletsRole = $CmdletsRole
+    }
+}
+
+function New-RBACGraphRow {
+    <#
+    .SYNOPSIS
+        One key and value row of a node detail.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)] [string]$Key, [Parameter()] [AllowNull()] $Value)
+    $v = "$Value"
+    if (-not $v) { $v = '-' }
+    return [ordered]@{ key = $Key; value = $v }
+}
+
+function Get-RBACVisualizerModel {
+    <#
+    .SYNOPSIS
+        Graph model for the visualizer: an assignment, a user or a role.
+    .DESCRIPTION
+        Returns { kind, meta, nodes, edges }. Nodes carry their detail rows and an
+        optional nav target ({ view, name, label }) for "Open in ..." links. Colours
+        and layout belong to the front end. Scope members are fetched separately with
+        Get-RBACScopeMembers using meta.customWriteScope.
+    .EXAMPLE
+        Get-RBACVisualizerModel -Kind Assignment -Name 'Mail Recipients-Helpdesk'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [ValidateSet('Assignment', 'User', 'Role')] [string]$Kind,
+        [Parameter(Mandatory = $true)] [string]$Name,
+        [Parameter()] [object[]]$Assignments
+    )
+
+    if (-not $Assignments) { $Assignments = @(Get-RBACRoleAssignments) }
+    $nodes = [System.Collections.Generic.List[object]]::new()
+    $edges = [System.Collections.Generic.List[object]]::new()
+    $groupSummary = {
+        param($entries)
+        $counts = @{}
+        foreach ($e in $entries) { $counts[$e.Group] = 1 + [int]$counts[$e.Group] }
+        (@('Read', 'Modify', 'Destructive', 'Create', 'Other') | Where-Object { $counts[$_] } | ForEach-Object { "$_ $($counts[$_])" }) -join ', '
+    }
+    $addCmdlets = {
+        param($entries, $parentId)
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            $e = $entries[$i]
+            $nodes.Add((New-RBACGraphNode -Id "cmd$i" -Type 'cmdlet' -Label $e.ShortName -Group $e.Group -Badge 'CMDLET' `
+                        -Tooltip "$($e.Name) [$($e.Group), $($e.Verb)]" `
+                        -Rows @((New-RBACGraphRow 'Full name' $e.Name), (New-RBACGraphRow 'Group' $e.Group), (New-RBACGraphRow 'Verb' $e.Verb)) `
+                        -Nav @{ view = 'Commands'; name = $e.ShortName; label = 'Look up in Command Lookup' }))
+            $edges.Add([ordered]@{ source = $parentId; target = "cmd$i"; kind = 'cmdlet'; group = $e.Group })
+        }
+    }
+    $readEntries = {
+        param($role)
+        try { return @(Get-RBACClassifiedRoleEntries -Role $role) }
+        catch { Write-Warning "$($_.Exception.Message)"; return @() }
+    }
+
+    switch ($Kind) {
+        'Assignment' {
+            $a = @($Assignments | Where-Object { "$($_.Name)" -eq $Name }) | Select-Object -First 1
+            if (-not $a) { throw [System.Management.Automation.ItemNotFoundException]::new("Assignment '$Name' not found.") }
+            $entries = & $readEntries "$($a.Role)"
+            $customWrite = Resolve-RBACScopeName -Assignment $a -Which Write
+            $write = Get-RBACScopeDisplay -Assignment $a -Which Write
+            $read = Get-RBACScopeDisplay -Assignment $a -Which Read
+            $eac = if ("$($a.RoleAssigneeType)" -ne 'RoleGroup') { $script:RBACEacDirectNote } else { '' }
+            $summary = & $groupSummary $entries
+
+            $hubRows = @(
+                (New-RBACGraphRow 'Role' $a.Role), (New-RBACGraphRow 'Assignee' $a.RoleAssignee),
+                (New-RBACGraphRow 'Assignee type' $a.RoleAssigneeType), (New-RBACGraphRow 'Write scope' $write),
+                (New-RBACGraphRow 'Read scope' $read), (New-RBACGraphRow 'Enabled' $a.Enabled),
+                (New-RBACGraphRow 'Cmdlets' $entries.Count))
+            if ($eac) { $hubRows += (New-RBACGraphRow 'EAC visibility' $eac) }
+            $nodes.Add((New-RBACGraphNode -Id 'hub' -Type 'hub' -Label "$($a.Name)" -Sub 'ASSIGNMENT' -Badge 'ASSIGNMENT' -Rows $hubRows `
+                        -Tooltip "Assignment: $($a.Name)" -Nav @{ view = 'Assignments'; name = "$($a.Name)"; label = 'Open in Role Assignments' }))
+
+            $roleRows = @(New-RBACGraphRow 'Cmdlets granted' $entries.Count)
+            if ($summary) { $roleRows += (New-RBACGraphRow 'By group' $summary) }
+            $nodes.Add((New-RBACGraphNode -Id 'role' -Type 'role' -Label "$($a.Role)" -Sub 'What: Role' -Badge 'ROLE' -Rows $roleRows `
+                        -Tooltip "Role: $($a.Role)" -Nav @{ view = 'Roles'; name = "$($a.Role)"; label = 'Open in Roles' }))
+
+            $asgRows = @(New-RBACGraphRow 'Type' $a.RoleAssigneeType)
+            if ($eac) { $asgRows += (New-RBACGraphRow 'EAC visibility' $eac) }
+            $nodes.Add((New-RBACGraphNode -Id 'assignee' -Type 'assignee' -Label "$($a.RoleAssignee)" -Sub "Who: $($a.RoleAssigneeType)" -Badge 'ASSIGNEE' `
+                        -Rows $asgRows -Tooltip "Assignee: $($a.RoleAssignee) ($($a.RoleAssigneeType))" `
+                        -Nav @{ view = 'UserRights'; name = "$($a.RoleAssignee)"; label = 'Look up in User Rights' }))
+
+            $scopeRows = @((New-RBACGraphRow 'Write scope' $write), (New-RBACGraphRow 'Read scope' $read))
+            $scopeNav = if ($customWrite) { @{ view = 'Scopes'; name = $customWrite; label = 'Open in Scopes' } } else { $null }
+            $nodes.Add((New-RBACGraphNode -Id 'scope' -Type 'scope' -Label $write -Sub "Where. Read: $read" -Badge 'SCOPE' -Rows $scopeRows `
+                        -Tooltip "Write scope: $write. Read scope: $read" -Nav $scopeNav))
+
+            foreach ($t in 'role', 'assignee', 'scope') { $edges.Add([ordered]@{ source = 'hub'; target = $t; kind = 'spoke'; group = '' }) }
+            & $addCmdlets $entries 'role'
+            $meta = [ordered]@{
+                title = "$($a.Name)"; role = "$($a.Role)"; assignee = "$($a.RoleAssignee)"; assigneeType = "$($a.RoleAssigneeType)"
+                scope = $write; readScope = $read; customWriteScope = $customWrite; cmdletCount = $entries.Count
+                enabled = [bool]$a.Enabled
+            }
+        }
+        'User' {
+            $rights = @(Get-RBACUserEffectiveRoles -User $Name -Assignments $Assignments)
+            $nodes.Add((New-RBACGraphNode -Id 'hub' -Type 'account' -Label $Name -Sub 'ACCOUNT' -Badge 'ACCOUNT' `
+                        -Rows @(New-RBACGraphRow 'Effective roles' $rights.Count) `
+                        -Nav @{ view = 'UserRights'; name = $Name; label = 'Look up in User Rights' }))
+            for ($i = 0; $i -lt $rights.Count; $i++) {
+                $r = $rights[$i]
+                $nodes.Add((New-RBACGraphNode -Id "r$i" -Type 'role' -Label "$($r.Role)" -Sub "$($r.Via)" -Group "Scope: $($r.WriteScope)" -Badge 'ROLE' `
+                            -Tooltip "$($r.Role). $($r.Via). Write: $($r.WriteScope). Read: $($r.ReadScope)" `
+                            -Rows @((New-RBACGraphRow 'Granted' $r.Via), (New-RBACGraphRow 'Write scope' $r.WriteScope), (New-RBACGraphRow 'Read scope' $r.ReadScope)) `
+                            -Nav @{ view = 'Roles'; name = "$($r.Role)"; label = 'Open in Roles' } -CmdletsRole "$($r.Role)"))
+                $edges.Add([ordered]@{ source = 'hub'; target = "r$i"; kind = 'spoke'; group = '' })
+            }
+            $meta = [ordered]@{ title = $Name; roleCount = $rights.Count }
+        }
+        'Role' {
+            $entries = & $readEntries $Name
+            $usedBy = @($Assignments | Where-Object { "$($_.Role)" -eq $Name })
+            $nodes.Add((New-RBACGraphNode -Id 'hub' -Type 'rolehub' -Label $Name -Sub 'ROLE' -Badge 'ROLE' -CmdletsRole $Name `
+                        -Rows @((New-RBACGraphRow 'Cmdlets' $entries.Count), (New-RBACGraphRow 'Used by' "$($usedBy.Count) assignment(s)")) `
+                        -Nav @{ view = 'Roles'; name = $Name; label = 'Open in Roles' }))
+            & $addCmdlets $entries 'hub'
+            for ($i = 0; $i -lt $usedBy.Count; $i++) {
+                $u = $usedBy[$i]
+                $toRights = @('RoleGroup', 'User', 'SecurityGroup') -contains "$($u.RoleAssigneeType)"
+                $nav = if ($toRights) { @{ view = 'UserRights'; name = "$($u.RoleAssignee)"; label = 'Look up in User Rights' } }
+                else { @{ view = 'Assignments'; name = "$($u.Name)"; label = 'Open in Role Assignments' } }
+                $nodes.Add((New-RBACGraphNode -Id "u$i" -Type 'usedby' -Label "$($u.RoleAssignee)" -Sub "Used by: $($u.RoleAssigneeType)" -Badge 'ASSIGNEE' `
+                            -Tooltip "Assignment: $($u.Name)" -Nav $nav `
+                            -Rows @((New-RBACGraphRow 'Assignment' $u.Name), (New-RBACGraphRow 'Type' $u.RoleAssigneeType), (New-RBACGraphRow 'Write scope' $u.RecipientWriteScope))))
+                $edges.Add([ordered]@{ source = 'hub'; target = "u$i"; kind = 'usedby'; group = '' })
+            }
+            $meta = [ordered]@{ title = $Name; cmdletCount = $entries.Count; usedBy = $usedBy.Count }
+        }
+    }
+    $meta.generated = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+    return [ordered]@{ kind = $Kind; meta = $meta; nodes = @($nodes); edges = @($edges) }
+}

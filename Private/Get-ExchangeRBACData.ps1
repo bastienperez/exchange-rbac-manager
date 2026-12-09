@@ -474,7 +474,7 @@ function Get-RBACUserEffectiveRoles {
         Walks the role assignments and keeps those that reach the user, either because
         the assignee name matches the user or because the user is a member of an
         assigned role group. Returns one row per effective role with the path (Via),
-        read scope and write scope. This is the CLI counterpart of the User Rights
+        read scope, write scope and the assignment name. This is the CLI counterpart of the User Rights
         section of the GUI.
     .PARAMETER User
         UPN or alias (or any fragment) to resolve.
@@ -523,6 +523,7 @@ function Get-RBACUserEffectiveRoles {
                     Via        = $via
                     ReadScope  = $assignment.RecipientReadScope
                     WriteScope = $assignment.RecipientWriteScope
+                    Assignment = $assignment.Name
                 })
         }
     }
