@@ -77,11 +77,12 @@ function Test-RBACWebToken {
     #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)] [string]$Expected,
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Expected,
         [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Presented
     )
 
-    if ([string]::IsNullOrEmpty($Presented)) { return $false }
+    # No token exists before the first session exchange: nothing matches.
+    if ([string]::IsNullOrEmpty($Expected) -or [string]::IsNullOrEmpty($Presented)) { return $false }
     $a = [System.Text.Encoding]::UTF8.GetBytes($Expected)
     $b = [System.Text.Encoding]::UTF8.GetBytes($Presented)
     if ($a.Length -ne $b.Length) { return $false }
@@ -112,7 +113,7 @@ function Test-RBACWebRequest {
         [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Token,
         [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$ContentType,
         [Parameter(Mandatory = $true)] [string[]]$AllowedHosts,
-        [Parameter(Mandatory = $true)] [string]$ExpectedToken
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$ExpectedToken
     )
 
     $deny = { param($status, $message) @{ Allowed = $false; Status = $status; Message = $message } }
@@ -241,22 +242,62 @@ function Send-RBACWebError {
     Send-RBACWebJson -Response $Response -Status $Status -Data @{ error = @{ message = $Message; detail = $Detail } }
 }
 
+function New-RBACWebHttpError {
+    <#
+    .SYNOPSIS
+        Build an exception that carries an HTTP status for the request handler.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)] [int]$Status, [Parameter(Mandatory = $true)] [string]$Message)
+    $ex = [System.ArgumentException]::new($Message)
+    $ex.Data['RBACWebStatus'] = $Status
+    return $ex
+}
+
 function Read-RBACWebBody {
     <#
     .SYNOPSIS
-        Read a JSON request body (1 MB at most) into a hashtable.
+        Read a JSON request body into a hashtable, with a hard size cap while reading.
+    .DESCRIPTION
+        Chunked bodies and bodies without Content-Length are refused (411). A
+        declared length above -MaxBytes is refused before reading (413). The stream
+        is then read through a fixed buffer and the read aborts as soon as more than
+        -MaxBytes arrived (413), whatever the header said. Errors carry their HTTP
+        status in Exception.Data['RBACWebStatus'].
+    .PARAMETER MaxBytes
+        Body cap. 1 MB for the API, 1 KB for POST /api/session.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)] $Request)
+    param(
+        [Parameter(Mandatory = $true)] $Request,
+        [Parameter()] [int]$MaxBytes = 1MB
+    )
 
     if (-not $Request.HasEntityBody) { return @{} }
-    if ($Request.ContentLength64 -gt 1MB) { throw [System.ArgumentException]::new('Request body too large.') }
-    $reader = [System.IO.StreamReader]::new($Request.InputStream, [System.Text.Encoding]::UTF8)
-    try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
-    if ($text.Length -gt 1MB) { throw [System.ArgumentException]::new('Request body too large.') }
+    $te = "$($Request.Headers['Transfer-Encoding'])"
+    if ($te -match 'chunked') { throw (New-RBACWebHttpError -Status 411 -Message 'Chunked request bodies are not accepted.') }
+    if ($Request.ContentLength64 -lt 0) { throw (New-RBACWebHttpError -Status 411 -Message 'Content-Length is required.') }
+    if ($Request.ContentLength64 -gt $MaxBytes) { throw (New-RBACWebHttpError -Status 413 -Message 'Request body too large.') }
+
+    $buffer = [byte[]]::new(4096)
+    $store = [System.IO.MemoryStream]::new()
+    try {
+        $total = 0
+        while ($true) {
+            $want = [Math]::Min($buffer.Length, $MaxBytes + 1 - $total)
+            if ($want -le 0) { throw (New-RBACWebHttpError -Status 413 -Message 'Request body too large.') }
+            $n = $Request.InputStream.Read($buffer, 0, $want)
+            if ($n -le 0) { break }
+            $total += $n
+            if ($total -gt $MaxBytes) { throw (New-RBACWebHttpError -Status 413 -Message 'Request body too large.') }
+            $store.Write($buffer, 0, $n)
+        }
+        $text = [System.Text.Encoding]::UTF8.GetString($store.ToArray())
+    }
+    finally { $store.Dispose() }
     if ([string]::IsNullOrWhiteSpace($text)) { return @{} }
     try { return (ConvertFrom-Json -InputObject $text -AsHashtable -ErrorAction Stop) }
-    catch { throw [System.ArgumentException]::new('Request body is not valid JSON.') }
+    catch { throw (New-RBACWebHttpError -Status 400 -Message 'Request body is not valid JSON.') }
 }
 
 function Open-RBACWebBrowser {
@@ -324,7 +365,9 @@ function New-RBACWebBootstrapCode {
     .DESCRIPTION
         The browser is opened on /?code=<code>, never on the token: a command line
         is readable by other local users. The code is random (32 bytes), single use
-        and expires after -Lifetime seconds. Issuing a new code replaces the old one.
+        and expires after -Lifetime seconds. Issuing a new code replaces the old one
+        and its binder. The current session token, if any, stays valid until the new
+        code is exchanged.
     #>
     [CmdletBinding()]
     param(
@@ -333,30 +376,92 @@ function New-RBACWebBootstrapCode {
     )
     $Server.BootCode = New-RBACWebToken
     $Server.BootExpires = [DateTime]::UtcNow.AddSeconds($Lifetime)
+    $Server.Binder = $null
     return $Server.BootCode
 }
 
-function Invoke-RBACWebSessionExchange {
+function Test-RBACWebBootCodeLive {
     <#
     .SYNOPSIS
-        Swap a bootstrap code for the session token, once.
+        True when a bootstrap code is pending and not expired.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)] [hashtable]$Server)
+    return (-not [string]::IsNullOrEmpty($Server.BootCode)) -and ([DateTime]::UtcNow -le $Server.BootExpires)
+}
+
+function New-RBACWebBinder {
+    <#
+    .SYNOPSIS
+        Issue the browser binder cookie value when the page loads with a valid code.
     .DESCRIPTION
-        Constant-time compare. A valid code is invalidated on use. A reused, expired
-        or wrong code gets 401. Returns @{ Status; Body }.
+        GET /?code=<code> with the pending, unexpired code gets a random binder in
+        an HttpOnly SameSite=Strict cookie. Only the first page load gets one. The
+        binder is required by POST /api/session, so a code read from a process list
+        cannot be redeemed by a client that did not load the page first. Returns the
+        binder, or $null when none is issued.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)] [hashtable]$Server,
         [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Code
     )
-    $deny = @{ Status = 401; Body = @{ error = @{ message = 'Invalid or expired code. Start a new session from the PowerShell console.'; detail = '' } } }
-    if ([string]::IsNullOrEmpty($Server.BootCode)) { return $deny }
-    if ([DateTime]::UtcNow -gt $Server.BootExpires) {
-        $Server.BootCode = $null
-        return $deny
+    if (-not (Test-RBACWebBootCodeLive -Server $Server)) { return $null }
+    if (-not [string]::IsNullOrEmpty($Server.Binder)) { return $null }
+    if (-not (Test-RBACWebToken -Expected $Server.BootCode -Presented $Code)) { return $null }
+    $Server.Binder = New-RBACWebToken
+    return $Server.Binder
+}
+
+function Get-RBACWebCookie {
+    <#
+    .SYNOPSIS
+        Read one cookie value from a raw Cookie header.
+    #>
+    [CmdletBinding()]
+    param([Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Header, [Parameter(Mandatory = $true)] [string]$Name)
+    if ([string]::IsNullOrEmpty($Header)) { return '' }
+    foreach ($part in $Header -split ';') {
+        $kv = $part.Trim() -split '=', 2
+        if ($kv.Count -eq 2 -and $kv[0] -eq $Name) { return $kv[1] }
     }
-    if (-not (Test-RBACWebToken -Expected $Server.BootCode -Presented $Code)) { return $deny }
+    return ''
+}
+
+function Invoke-RBACWebSessionExchange {
+    <#
+    .SYNOPSIS
+        Swap the bootstrap code and binder for a newly minted session token, once.
+    .DESCRIPTION
+        No token exists before this call: it is minted here. Requires the pending
+        unexpired code and the binder cookie set by the page load, both compared in
+        constant time. On success the code and binder are invalidated. Any other
+        attempt, including every attempt after a success, gets 401 and a console
+        warning. Returns @{ Status; Body }.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [hashtable]$Server,
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Code,
+        [Parameter()] [AllowNull()] [AllowEmptyString()] [string]$Binder
+    )
+    $deny = {
+        param($reason)
+        Write-Warning "Refused a web UI session request: $reason"
+        @{ Status = 401; Body = @{ error = @{ message = 'Invalid or expired code. Press L in the PowerShell console to open a new session.'; detail = '' } } }
+    }
+    if ([string]::IsNullOrEmpty($Server.BootCode)) { return (& $deny 'no code is pending (already used or never issued).') }
+    if ([DateTime]::UtcNow -gt $Server.BootExpires) {
+        $Server.BootCode = $null; $Server.Binder = $null
+        return (& $deny 'the code expired.')
+    }
+    if ([string]::IsNullOrEmpty($Server.Binder) -or -not (Test-RBACWebToken -Expected $Server.Binder -Presented $Binder)) {
+        return (& $deny 'missing or wrong browser binder cookie.')
+    }
+    if (-not (Test-RBACWebToken -Expected $Server.BootCode -Presented $Code)) { return (& $deny 'wrong code.') }
     $Server.BootCode = $null
+    $Server.Binder = $null
+    $Server.Token = New-RBACWebToken
     return @{ Status = 200; Body = @{ token = $Server.Token } }
 }
 
@@ -388,8 +493,17 @@ function Invoke-RBACWebRequest {
         }
 
         if ($path -eq '/api/session' -and $request.HttpMethod -eq 'POST') {
-            $body = Read-RBACWebBody -Request $request
-            $result = Invoke-RBACWebSessionExchange -Server $Server -Code ([string]$body['code'])
+            try { $body = Read-RBACWebBody -Request $request -MaxBytes 1KB }
+            catch {
+                $status = if ($_.Exception.Data.Contains('RBACWebStatus')) { [int]$_.Exception.Data['RBACWebStatus'] } else { 400 }
+                Write-Warning "Refused a web UI session request: $($_.Exception.Message)"
+                Send-RBACWebError -Response $response -Status $status -Message $_.Exception.Message
+                return
+            }
+            $binder = Get-RBACWebCookie -Header $request.Headers['Cookie'] -Name 'rbac_binder'
+            $result = Invoke-RBACWebSessionExchange -Server $Server -Code ([string]$body['code']) -Binder $binder
+            # Clear the binder cookie whatever the outcome.
+            $response.AppendHeader('Set-Cookie', 'rbac_binder=; Path=/api/session; HttpOnly; SameSite=Strict; Max-Age=0')
             $status = $result.Status
             Send-RBACWebJson -Response $response -Status $status -Data $result.Body
             return
@@ -406,6 +520,11 @@ function Invoke-RBACWebRequest {
             $status = 404
             Send-RBACWebError -Response $response -Status 404 -Message 'Not found.'
             return
+        }
+        $code = $request.QueryString['code']
+        if ($code -and [System.IO.Path]::GetFileName($file) -eq 'index.html') {
+            $binder = New-RBACWebBinder -Server $Server -Code $code
+            if ($binder) { $response.AppendHeader('Set-Cookie', "rbac_binder=$binder; Path=/api/session; HttpOnly; SameSite=Strict") }
         }
         $status = 200
         $bytes = if ($request.HttpMethod -eq 'HEAD') { [byte[]]::new(0) } else { [System.IO.File]::ReadAllBytes($file) }
@@ -461,7 +580,7 @@ function Start-RBACWebServer {
         Port      = $bound.Port
         Hosts     = $bound.Hosts
         BaseUrl   = $bound.BaseUrl
-        Token     = New-RBACWebToken
+        Token     = $null
         WebRoot   = Join-Path -Path $moduleRoot -ChildPath 'Web'
         Running   = $true
         Demo      = [bool]$Demo

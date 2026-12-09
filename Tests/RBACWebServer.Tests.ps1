@@ -78,38 +78,129 @@ Describe 'Static path resolution' {
     }
 }
 
-Describe 'Bootstrap code' {
+Describe 'Bootstrap code and session exchange' {
     BeforeEach {
-        $script:Server = @{ Token = 'the-session-token' }
+        $script:Server = @{ Token = $null }
         $script:Code = New-RBACWebBootstrapCode -Server $script:Server
+        $script:Binder = New-RBACWebBinder -Server $script:Server -Code $script:Code
     }
-    It 'swaps a valid code for the token once' {
-        $r = Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code
+    It 'has no token before the exchange' {
+        $script:Server.Token | Should -BeNullOrEmpty
+        (Test-RBACWebRequest -Method GET -Path '/api/ping' -HostHeader '127.0.0.1:50000' -AllowedHosts @('127.0.0.1:50000') -ExpectedToken $script:Server.Token -Token '').Status | Should -Be 401
+    }
+    It 'mints the token at the exchange' {
+        $r = Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code -Binder $script:Binder
         $r.Status | Should -Be 200
-        $r.Body.token | Should -Be 'the-session-token'
+        $r.Body.token | Should -Match '^[A-Za-z0-9_-]{43}$'
+        $script:Server.Token | Should -Be $r.Body.token
+        $script:Server.BootCode | Should -BeNullOrEmpty
+        $script:Server.Binder | Should -BeNullOrEmpty
     }
-    It 'refuses a reused code with 401' {
-        $null = Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code
-        $r = Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code
+    It 'refuses a reused code with 401 and a console warning' {
+        $null = Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code -Binder $script:Binder
+        $first = $script:Server.Token
+        $r = Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code -Binder $script:Binder -WarningVariable w -WarningAction SilentlyContinue
         $r.Status | Should -Be 401
         $r.Body.ContainsKey('token') | Should -BeFalse
+        "$w" | Should -Match 'Refused'
+        $script:Server.Token | Should -Be $first
+    }
+    It 'refuses any attempt after a success, even with other values' {
+        $null = Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code -Binder $script:Binder
+        $r = Invoke-RBACWebSessionExchange -Server $script:Server -Code 'other' -Binder 'other' -WarningVariable w -WarningAction SilentlyContinue
+        $r.Status | Should -Be 401
+        "$w" | Should -Match 'already used'
     }
     It 'refuses an expired code with 401' {
         $script:Server.BootExpires = [DateTime]::UtcNow.AddSeconds(-1)
-        (Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code).Status | Should -Be 401
+        (Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code -Binder $script:Binder -WarningAction SilentlyContinue).Status | Should -Be 401
         $script:Server.BootCode | Should -BeNullOrEmpty
+        $script:Server.Token | Should -BeNullOrEmpty
     }
     It 'refuses a wrong code with 401' {
-        (Invoke-RBACWebSessionExchange -Server $script:Server -Code 'wrong').Status | Should -Be 401
-        (Invoke-RBACWebSessionExchange -Server $script:Server -Code '').Status | Should -Be 401
+        (Invoke-RBACWebSessionExchange -Server $script:Server -Code 'wrong' -Binder $script:Binder -WarningAction SilentlyContinue).Status | Should -Be 401
+        (Invoke-RBACWebSessionExchange -Server $script:Server -Code '' -Binder $script:Binder -WarningAction SilentlyContinue).Status | Should -Be 401
+        $script:Server.Token | Should -BeNullOrEmpty
+    }
+    It 'refuses a valid code without the binder cookie (code read from ps, page not loaded)' {
+        (Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code -Binder '' -WarningAction SilentlyContinue).Status | Should -Be 401
+        (Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code -Binder 'forged' -WarningAction SilentlyContinue).Status | Should -Be 401
+        $script:Server.Token | Should -BeNullOrEmpty
+    }
+    It 'issues the binder only once, and only for the valid code' {
+        New-RBACWebBinder -Server $script:Server -Code $script:Code | Should -BeNullOrEmpty
+        $s2 = @{ Token = $null }
+        $c2 = New-RBACWebBootstrapCode -Server $s2
+        New-RBACWebBinder -Server $s2 -Code 'wrong' | Should -BeNullOrEmpty
+        New-RBACWebBinder -Server $s2 -Code $c2 | Should -Not -BeNullOrEmpty
+    }
+    It 'issues no binder for an expired code' {
+        $s2 = @{ Token = $null }
+        $c2 = New-RBACWebBootstrapCode -Server $s2
+        $s2.BootExpires = [DateTime]::UtcNow.AddSeconds(-1)
+        New-RBACWebBinder -Server $s2 -Code $c2 | Should -BeNullOrEmpty
     }
     It 'expires after 60 seconds by default' {
         ($script:Server.BootExpires - [DateTime]::UtcNow).TotalSeconds | Should -BeGreaterThan 55
         ($script:Server.BootExpires - [DateTime]::UtcNow).TotalSeconds | Should -BeLessOrEqual 60
     }
-    It 'invalidates the previous code when a new one is issued' {
+    It 'invalidates the previous code and binder when a new code is issued' {
         $null = New-RBACWebBootstrapCode -Server $script:Server
-        (Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code).Status | Should -Be 401
+        (Invoke-RBACWebSessionExchange -Server $script:Server -Code $script:Code -Binder $script:Binder -WarningAction SilentlyContinue).Status | Should -Be 401
+    }
+    It 'reads the binder from a Cookie header' {
+        Get-RBACWebCookie -Header 'a=1; rbac_binder=xyz; b=2' -Name 'rbac_binder' | Should -Be 'xyz'
+        Get-RBACWebCookie -Header '' -Name 'rbac_binder' | Should -Be ''
+        Get-RBACWebCookie -Header 'rbac_binderx=1' -Name 'rbac_binder' | Should -Be ''
+    }
+}
+
+Describe 'Body reader caps' {
+    BeforeAll {
+        function New-FakeRequest {
+            param([string]$Text = '', [long]$ContentLength = -2, [string]$TransferEncoding = '')
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+            $headers = [System.Collections.Specialized.NameValueCollection]::new()
+            if ($TransferEncoding) { $headers.Add('Transfer-Encoding', $TransferEncoding) }
+            [pscustomobject]@{
+                HasEntityBody  = ($bytes.Length -gt 0 -or $TransferEncoding)
+                ContentLength64 = if ($ContentLength -eq -2) { [long]$bytes.Length } else { $ContentLength }
+                Headers        = $headers
+                InputStream    = [System.IO.MemoryStream]::new($bytes)
+            }
+        }
+        function Get-ReadStatus { param($Request, $Max)
+            try { $null = Read-RBACWebBody -Request $Request -MaxBytes $Max; return 200 }
+            catch { return [int]$_.Exception.Data['RBACWebStatus'] }
+        }
+    }
+    It 'parses a small JSON body' {
+        (Read-RBACWebBody -Request (New-FakeRequest -Text '{"code":"abc"}') -MaxBytes 1KB)['code'] | Should -Be 'abc'
+    }
+    It 'returns an empty hashtable without body' {
+        (Read-RBACWebBody -Request (New-FakeRequest) -MaxBytes 1KB).Count | Should -Be 0
+    }
+    It 'refuses chunked bodies with 411' { Get-ReadStatus (New-FakeRequest -Text '{}' -TransferEncoding 'chunked') 1KB | Should -Be 411 }
+    It 'refuses a missing Content-Length with 411' { Get-ReadStatus (New-FakeRequest -Text '{}' -ContentLength -1) 1KB | Should -Be 411 }
+    It 'refuses a declared length above the cap with 413 before reading' {
+        $req = New-FakeRequest -Text ('{"a":"' + ('x' * 2000) + '"}')
+        Get-ReadStatus $req 1KB | Should -Be 413
+        $req.InputStream.Position | Should -Be 0
+    }
+    It 'aborts while reading when the stream is larger than the cap, whatever the header says' {
+        $req = New-FakeRequest -Text ('{"a":"' + ('x' * 50000) + '"}') -ContentLength 10
+        Get-ReadStatus $req 1KB | Should -Be 413
+        $req.InputStream.Position | Should -BeLessOrEqual 1025
+    }
+    It 'accepts exactly the cap' {
+        $text = '{"a":"' + ('x' * (1024 - 8)) + '"}'
+        [System.Text.Encoding]::UTF8.GetByteCount($text) | Should -Be 1024
+        Get-ReadStatus (New-FakeRequest -Text $text) 1KB | Should -Be 200
+    }
+    It 'refuses invalid JSON with 400' { Get-ReadStatus (New-FakeRequest -Text '{nope') 1KB | Should -Be 400 }
+    It 'applies the 1 MB cap on other routes while reading' {
+        $req = New-FakeRequest -Text ('x' * (1MB + 10)) -ContentLength 5
+        Get-ReadStatus $req 1MB | Should -Be 413
     }
 }
 
