@@ -1,0 +1,17 @@
+/* RBAC Visualizer. Node colours are SVG attributes set by visualizer.js. */
+
+.viz-wrap { position: absolute; inset: 0; background: var(--panel-2); overflow: hidden; }
+.viz-svg { width: 100%; height: 100%; display: block; cursor: grab; user-select: none; }
+.viz-wrap.panning .viz-svg { cursor: grabbing; }
+.viz-node { cursor: pointer; transition: opacity 0.12s; }
+.viz-node:focus-visible { outline: none; }
+.viz-node:focus-visible rect, .viz-node.selected rect { stroke: var(--accent); stroke-width: 3; }
+.viz-plus { cursor: pointer; }
+.viz-plus:hover circle, .viz-plus:focus-visible circle { stroke: var(--accent); stroke-width: 2.2; }
+.viz-focus .viz-node:not(.lit) { opacity: 0.28; }
+.viz-focus path:not(.lit) { opacity: 0.18; }
+.viz-legend { position: absolute; left: 12px; bottom: 12px; display: flex; flex-wrap: wrap; gap: 4px 12px; max-width: 70%; padding: 6px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+.viz-legend-item { display: flex; align-items: center; gap: 6px; }
+.viz-swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.viz-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .viz-node { transition: none; } }

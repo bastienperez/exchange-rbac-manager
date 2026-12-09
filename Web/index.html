@@ -1,10 +1,112 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<title>Exchange RBAC Manager</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Exchange RBAC Manager</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="visualizer.css">
+  <script type="module" src="app.js"></script>
 </head>
 <body>
-<p>Exchange RBAC Manager web UI. The interface ships in a later step.</p>
+  <div id="boot" class="boot">
+    <div class="boot-card">
+      <div class="brand-mark" aria-hidden="true"></div>
+      <h1>Exchange RBAC Manager</h1>
+      <p id="boot-msg">Starting the session.</p>
+    </div>
+  </div>
+
+  <div id="app" class="app" hidden>
+    <aside class="sidebar" aria-label="Navigation">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div>
+          <div class="brand-title">Exchange RBAC</div>
+          <div class="brand-sub">Manager</div>
+        </div>
+      </div>
+
+      <section class="conn-card" aria-label="Connection">
+        <div class="conn-status"><span id="conn-dot" class="dot dot-off"></span><span id="conn-text">Not connected</span></div>
+        <div id="conn-tenant" class="conn-tenant"></div>
+        <label class="check"><input type="checkbox" id="opt-wam"> Use WAM (broker)</label>
+        <label class="check" id="opt-device-row"><input type="checkbox" id="opt-device"> Device code sign-in</label>
+        <div class="conn-actions">
+          <button type="button" id="btn-connect" class="btn btn-primary">Connect</button>
+          <button type="button" id="btn-disconnect" class="btn" disabled>Disconnect</button>
+        </div>
+      </section>
+
+      <nav id="nav" class="nav"></nav>
+
+      <footer class="side-footer">
+        <div id="mod-version" class="muted"></div>
+        <div class="links">
+          <a href="https://www.linkedin.com/in/perez-bastien/" target="_blank" rel="noopener noreferrer">LinkedIn</a>
+          <a href="https://github.com/bastienperez/exchange-rbac-manager" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://clidsys.com" target="_blank" rel="noopener noreferrer">Clidsys</a>
+        </div>
+        <button type="button" id="btn-quit" class="btn btn-ghost btn-small">Quit</button>
+      </footer>
+    </aside>
+
+    <main class="main">
+      <header class="content-head">
+        <div id="crumbs" class="crumbs"></div>
+        <h2 id="view-title"></h2>
+        <p id="view-desc" class="muted"></p>
+        <div id="demo-banner" class="demo-banner" hidden>Demo mode. Fictitious contoso.com data. Writes do nothing.</div>
+      </header>
+
+      <div class="toolbar" role="toolbar" aria-label="View tools">
+        <div class="search-wrap" id="search-wrap">
+          <input type="search" id="search" placeholder="Search" autocomplete="off" spellcheck="false" aria-label="Search">
+          <ul id="suggest" class="suggest" role="listbox" hidden></ul>
+        </div>
+        <div class="grid-mods" id="grid-mods">
+          <button type="button" class="btn btn-toggle" id="tg-filter" aria-pressed="false">Filter</button>
+          <button type="button" class="btn btn-toggle" id="tg-wrap" aria-pressed="true">Wrap</button>
+          <button type="button" class="btn" id="btn-autofit">Auto-fit</button>
+        </div>
+        <div class="tools" id="tools"></div>
+        <div class="primary" id="primary"></div>
+      </div>
+
+      <div id="chips" class="chips" role="group" aria-label="Quick filters"></div>
+
+      <div class="content">
+        <div id="grid-host" class="grid-host"></div>
+        <div id="viz-host" class="viz-host" hidden></div>
+        <div id="loading" class="loading" hidden><div class="spinner" aria-hidden="true"></div><span id="loading-msg">Loading</span></div>
+        <aside id="details" class="details" hidden aria-label="Inspector"></aside>
+      </div>
+
+      <div id="actionbar" class="actionbar" hidden></div>
+
+      <section class="logdrawer" id="logdrawer">
+        <button type="button" class="log-head" id="log-toggle" aria-expanded="false">Activity log <span id="log-count" class="count">0</span></button>
+        <div class="log-body" id="log-body" hidden>
+          <div class="log-tools">
+            <button type="button" class="btn btn-small" id="log-clear">Clear</button>
+            <button type="button" class="btn btn-small" id="log-export">Export</button>
+          </div>
+          <pre id="log-text" class="log-text"></pre>
+        </div>
+      </section>
+
+      <footer class="statusbar">
+        <span id="status-dot" class="dot dot-info"></span>
+        <span id="status-text" class="status-text">Ready.</span>
+        <span id="status-count" class="muted"></span>
+        <span id="status-exo" class="muted"></span>
+      </footer>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>
