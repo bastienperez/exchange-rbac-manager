@@ -397,9 +397,14 @@ function New-RBACWebBinder {
     .DESCRIPTION
         GET /?code=<code> with the pending, unexpired code gets a random binder in
         an HttpOnly SameSite=Strict cookie. Only the first page load gets one. The
-        binder is required by POST /api/session, so a code read from a process list
-        cannot be redeemed by a client that did not load the page first. Returns the
-        binder, or $null when none is issued.
+        binder is required by POST /api/session, so the exchange only succeeds for
+        the client that loaded the page first.
+        This does not protect against code theft from the process list. A local
+        process of another user that reads the code within 60 seconds and loads the
+        page before the browser does wins the race and gets the session. The real
+        page then fails its exchange and the console warns on that second
+        exchange. This is the accepted residual risk for a tool bound to 127.0.0.1.
+        Returns the binder, or $null when none is issued.
     #>
     [CmdletBinding()]
     param(
