@@ -39,12 +39,21 @@ jobs:
           Write-Host "✅ Found: $file" -ForegroundColor Green
         }
 
-        $requiredDirs = @('Public', 'Private')
+        $requiredDirs = @('Public', 'Private', 'Data', 'Web')
         foreach ($dir in $requiredDirs) {
           if (-not (Test-Path $dir -PathType Container)) {
             throw "Required directory not found: $dir"
           }
           Write-Host "✅ Found directory: $dir" -ForegroundColor Green
+        }
+
+        # Files the module reads at run time: the built-in reference, the demo data
+        # and the web UI entry point.
+        foreach ($file in @('Data/BuiltInBaseline.json', 'Data/DemoData.json', 'Web/index.html', 'Web/app.js')) {
+          if (-not (Test-Path $file)) {
+            throw "Required file not found: $file"
+          }
+          Write-Host "✅ Found: $file" -ForegroundColor Green
         }
 
     - name: 📦 Prepare Module for Publishing
@@ -63,6 +72,8 @@ jobs:
           @{ Source = "$env:MODULE_NAME.psm1"; Destination = "$publishDir\$env:MODULE_NAME.psm1" }
           @{ Source = "Public";                Destination = "$publishDir\Public" }
           @{ Source = "Private";               Destination = "$publishDir\Private" }
+          @{ Source = "Data";                  Destination = "$publishDir\Data" }
+          @{ Source = "Web";                   Destination = "$publishDir\Web" }
           @{ Source = "README.md";             Destination = "$publishDir\README.md" }
         )
 
@@ -77,6 +88,13 @@ jobs:
             }
           } else {
             Write-Warning "⚠️ Item not found: $($item.Source)"
+          }
+        }
+
+        # A missing folder must stop the publish, not only warn.
+        foreach ($dir in @('Public', 'Private', 'Data', 'Web')) {
+          if (-not (Test-Path (Join-Path $publishDir $dir) -PathType Container)) {
+            throw "Packaging failed: $dir is missing from $publishDir"
           }
         }
 

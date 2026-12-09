@@ -1,0 +1,63 @@
+{
+  "Note": "Fictitious data for -Demo mode. contoso.com placeholders only. Built-in role groups and roles come from BuiltInBaseline.json.",
+  "Organization": "contoso.onmicrosoft.com",
+  "Admin": "admin@contoso.com",
+  "Users": [
+    { "Name": "Alex Wilber", "Upn": "alex.wilber@contoso.com", "Department": "Sales", "Type": "UserMailbox" },
+    { "Name": "Megan Bowen", "Upn": "megan.bowen@contoso.com", "Department": "Sales", "Type": "UserMailbox" },
+    { "Name": "Lee Gu", "Upn": "lee.gu@contoso.com", "Department": "IT", "Type": "UserMailbox" },
+    { "Name": "Isaiah Langer", "Upn": "isaiah.langer@contoso.com", "Department": "Helpdesk", "Type": "UserMailbox" },
+    { "Name": "Diego Siciliani", "Upn": "diego.siciliani@contoso.com", "Department": "HR", "Type": "UserMailbox" },
+    { "Name": "Nestor Wilke", "Upn": "nestor.wilke@contoso.com", "Department": "Operations", "Type": "UserMailbox" },
+    { "Name": "Patti Fernandez", "Upn": "patti.fernandez@contoso.com", "Department": "Executive", "Type": "UserMailbox" },
+    { "Name": "Lynne Robbins", "Upn": "lynne.robbins@contoso.com", "Department": "Sales", "Type": "UserMailbox" },
+    { "Name": "Johanna Lorenz", "Upn": "johanna.lorenz@contoso.com", "Department": "Sales", "Type": "UserMailbox" },
+    { "Name": "Grady Archie", "Upn": "grady.archie@contoso.com", "Department": "Sales", "Type": "UserMailbox" },
+    { "Name": "Sales Team", "Upn": "sales@contoso.com", "Department": "Sales", "Type": "MailUniversalDistributionGroup" },
+    { "Name": "Sales Room 1", "Upn": "salesroom1@contoso.com", "Department": "Sales", "Type": "RoomMailbox" },
+    { "Name": "Sales Shared", "Upn": "salesshared@contoso.com", "Department": "Sales", "Type": "SharedMailbox" },
+    { "Name": "Support Shared", "Upn": "support@contoso.com", "Department": "Helpdesk", "Type": "SharedMailbox" }
+  ],
+  "Members": {
+    "Organization Management": [ "admin@contoso.com", "lee.gu@contoso.com" ],
+    "Recipient Management": [ "lee.gu@contoso.com" ],
+    "Help Desk": [ "isaiah.langer@contoso.com" ],
+    "View-Only Organization Management": [ "nestor.wilke@contoso.com" ],
+    "Compliance Management": [ "diego.siciliani@contoso.com" ]
+  },
+  "CustomRoles": [
+    { "Name": "Contoso Mail Recipients Limited", "Parent": "Mail Recipients", "Description": "Mail recipient tasks for the helpdesk, no remove cmdlets.",
+      "Cmdlets": [ "Get-Mailbox", "Set-Mailbox", "Get-Recipient", "Get-MailUser", "Set-MailUser", "Get-MailboxStatistics", "Set-CASMailbox", "Get-CASMailbox" ] },
+    { "Name": "Contoso Calendar Viewer", "Parent": "Mail Recipients", "Description": "Read calendar settings and permissions.",
+      "Cmdlets": [ "Get-CalendarProcessing", "Get-MailboxFolderPermission", "Get-Mailbox" ] },
+    { "Name": "Contoso Unused Role", "Parent": "View-Only Recipients", "Description": "Left over from a pilot. Not assigned.",
+      "Cmdlets": [ "Get-Recipient" ] }
+  ],
+  "CustomRoleGroups": [
+    { "Name": "Contoso Sales Helpdesk", "Description": "Helpdesk for the Sales department mailboxes.",
+      "Roles": [ "Contoso Mail Recipients Limited" ], "Members": [ "isaiah.langer@contoso.com", "megan.bowen@contoso.com" ], "Scope": "Sales recipients" },
+    { "Name": "Contoso Calendar Team", "Description": "Calendar support.",
+      "Roles": [ "Contoso Calendar Viewer" ], "Members": [ "alex.wilber@contoso.com" ], "Scope": "" }
+  ],
+  "Scopes": [
+    { "Name": "Sales recipients", "RecipientFilter": "Department -eq 'Sales'", "RecipientRoot": "", "ScopeRestrictionType": "RecipientScope", "Exclusive": false },
+    { "Name": "Helpdesk shared mailboxes", "RecipientFilter": "RecipientTypeDetails -eq 'SharedMailbox'", "RecipientRoot": "", "ScopeRestrictionType": "RecipientScope", "Exclusive": false },
+    { "Name": "Executive mailboxes", "RecipientFilter": "Department -eq 'Executive'", "RecipientRoot": "", "ScopeRestrictionType": "RecipientScope", "Exclusive": true }
+  ],
+  "DirectAssignments": [
+    { "Name": "Mail Recipients-Lee Gu", "Role": "Mail Recipients", "Assignee": "lee.gu@contoso.com", "Type": "User", "Scope": "Executive mailboxes", "Enabled": true },
+    { "Name": "Contoso Calendar Viewer-Patti", "Role": "Contoso Calendar Viewer", "Assignee": "patti.fernandez@contoso.com", "Type": "User", "Scope": "", "Enabled": false }
+  ],
+  "Applications": [
+    { "Name": "Application Mail.Read-Contoso Archiver", "Role": "Application Mail.Read", "Assignee": "Contoso Archiver", "Scope": "Sales recipients" },
+    { "Name": "Application Calendars.Read-Contoso Booking", "Role": "Application Calendars.Read", "Assignee": "Contoso Booking", "Scope": "" }
+  ],
+  "Audit": [
+    { "HoursAgo": 2, "Caller": "admin@contoso.com", "Cmdlet": "New-ManagementRoleAssignment", "Object": "Contoso Mail Recipients Limited-Contoso Sales Helpdesk", "Parameters": { "Role": "Contoso Mail Recipients Limited", "SecurityGroup": "Contoso Sales Helpdesk", "CustomRecipientWriteScope": "Sales recipients" } },
+    { "HoursAgo": 5, "Caller": "admin@contoso.com", "Cmdlet": "New-ManagementScope", "Object": "Sales recipients", "Parameters": { "RecipientRestrictionFilter": "Department -eq 'Sales'" } },
+    { "HoursAgo": 26, "Caller": "lee.gu@contoso.com", "Cmdlet": "Add-RoleGroupMember", "Object": "Help Desk", "Parameters": { "Member": "isaiah.langer@contoso.com" } },
+    { "HoursAgo": 80, "Caller": "admin@contoso.com", "Cmdlet": "Set-ManagementRoleAssignment", "Object": "Contoso Calendar Viewer-Patti", "Parameters": { "Enabled": "False" } },
+    { "HoursAgo": 200, "Caller": "admin@contoso.com", "Cmdlet": "New-ManagementRole", "Object": "Contoso Unused Role", "Parameters": { "Parent": "View-Only Recipients" } },
+    { "HoursAgo": 600, "Caller": "admin@contoso.com", "Cmdlet": "New-RoleGroup", "Object": "Contoso Calendar Team", "Parameters": { "Roles": "Contoso Calendar Viewer" } }
+  ]
+}
