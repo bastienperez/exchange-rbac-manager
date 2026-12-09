@@ -225,6 +225,25 @@ function Get-RBACWebRouteTable {
 
         # ---------------- Reads ----------------
         'GET /api/rolegroups' = { param($Query, $Body, $Server) Assert-RBACWebConnected; , @(Get-RBACRoleGroups | ConvertTo-RBACWebRow) }
+        'GET /api/rolegroups/detail' = {
+            param($Query, $Body, $Server)
+            Assert-RBACWebConnected
+            $name = Get-RBACWebParam -Source $Query -Name 'name' -Required
+            $assignments = Get-RBACWebAssignments -Server $Server
+            $roles = if ($Server.Cache.ContainsKey('Roles')) { $Server.Cache['Roles'] } else { $null }
+            try {
+                $d = Get-RBACRoleGroupDetail -Name $name -Assignments $assignments -Roles $roles
+            }
+            catch [System.Management.Automation.ItemNotFoundException] { Stop-RBACWebRoute -Status 404 -Message "$($_.Exception.Message)" }
+            catch { Stop-RBACWebRoute -Status 404 -Message "Could not read role group '$name'." -Detail "$($_.Exception.Message)" }
+            [ordered]@{
+                Name = $d.Name; Description = $d.Description; Origin = $d.Origin; ManagedBy = @($d.ManagedBy)
+                WhenCreated = $d.WhenCreated; MemberCount = $d.MemberCount; MembersShown = $d.MembersShown
+                Members = @($d.Members | ConvertTo-RBACWebRow)
+                Roles = @($d.Roles | ForEach-Object { [ordered]@{ Name = $_.Name; Origin = $_.Origin; Parent = $_.Parent; Cmdlets = @($_.Cmdlets) } })
+                Assignments = @($d.Assignments | ConvertTo-RBACWebRow); WriteScopes = @($d.WriteScopes); CmdletCount = $d.CmdletCount
+            }
+        }
         'GET /api/roles' = {
             param($Query, $Body, $Server)
             Assert-RBACWebConnected

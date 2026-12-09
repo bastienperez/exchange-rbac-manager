@@ -46,12 +46,14 @@ function New-RBACDemoState {
         $groups.Add([pscustomobject]@{
                 Name = "$($g.Name)"; DisplayName = "$($g.Name)"; Description = "Microsoft built-in role group."
                 Roles = @($g.Roles); Members = @($members["$($g.Name)"] | Where-Object { $_ }); Scope = ''
+                ManagedBy = @(); WhenCreated = $created
             })
     }
     foreach ($g in @($demo.CustomRoleGroups)) {
         $groups.Add([pscustomobject]@{
                 Name = "$($g.Name)"; DisplayName = "$($g.Name)"; Description = "$($g.Description)"
                 Roles = @($g.Roles); Members = @($g.Members); Scope = "$($g.Scope)"
+                ManagedBy = @('Organization Management'); WhenCreated = (Get-Date).Date.AddDays(-90)
             })
     }
 

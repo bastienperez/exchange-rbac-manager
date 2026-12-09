@@ -62,7 +62,7 @@ function colorFor(node) {
 export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'viz-wrap';
-  const root = svg('svg', { class: 'viz-svg', role: 'img', 'aria-label': 'RBAC graph', 'font-family': 'Segoe UI, system-ui, sans-serif' });
+  const root = svg('svg', { class: 'viz-svg', role: 'img', 'aria-label': 'RBAC graph', 'font-family': 'IBM Plex Sans, Segoe UI, system-ui, sans-serif' });
   const defs = svg('defs', {}, root);
   const marker = svg('marker', { id: 'viz-arrow', viewBox: '0 0 10 10', refX: '10', refY: '5', markerWidth: '7', markerHeight: '7', orient: 'auto-start-reverse' }, defs);
   svg('path', { d: 'M 0 0 L 10 5 L 0 10 z', fill: '#94A3B8' }, marker);
@@ -473,7 +473,7 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
       const title = (model.meta && model.meta.title) || 'RBAC graph';
       const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
       const doc = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${esc(title)}</title>
-<style>html,body{margin:0;height:100%;font-family:Segoe UI,system-ui,sans-serif;background:#F8FAFC}header{padding:10px 16px;border-bottom:1px solid #E2E8F0;background:#fff}h1{font-size:16px;margin:0}p{margin:2px 0 0;color:#64748B;font-size:12px}#c{position:absolute;inset:58px 0 0 0;overflow:hidden;cursor:grab}#c svg{width:100%;height:100%}</style></head>
+<style>html,body{margin:0;height:100%;font-family:IBM Plex Sans,Segoe UI,system-ui,sans-serif;background:#FAFAFA}header{padding:10px 16px;border-bottom:1px solid #E2E8F0;background:#fff}h1{font-size:16px;margin:0}p{margin:2px 0 0;color:#64748B;font-size:12px}#c{position:absolute;inset:58px 0 0 0;overflow:hidden;cursor:grab}#c svg{width:100%;height:100%}</style></head>
 <body><header><h1>${esc(title)}</h1><p>Exported ${esc(new Date().toISOString().slice(0, 16).replace('T', ' '))} from Exchange RBAC Manager. Wheel to zoom, drag to pan.</p></header><div id="c">${markup}</div>
 <script>(function(){var s=document.querySelector('#c svg');s.removeAttribute('width');s.removeAttribute('height');var v=s.viewBox.baseVal,d=null;
 s.addEventListener('wheel',function(e){e.preventDefault();var f=e.deltaY<0?0.9:1.1,r=s.getBoundingClientRect(),px=v.x+(e.clientX-r.left)/r.width*v.width,py=v.y+(e.clientY-r.top)/r.height*v.height;v.x=px-(px-v.x)*f;v.y=py-(py-v.y)*f;v.width*=f;v.height*=f;},{passive:false});
