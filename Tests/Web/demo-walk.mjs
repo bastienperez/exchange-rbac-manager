@@ -45,8 +45,8 @@ async function waitForInfo() {
 }
 
 const VIEWS = [
-  ['RoleGroups', 'Role groups'], ['Roles', 'Roles'], ['Assignments', 'Role assignments'], ['Applications', 'Applications'],
-  ['Scopes', 'Scopes'], ['UserRights', 'User rights'], ['Commands', 'Command lookup'], ['MyCmdlets', 'My cmdlets'],
+  ['UserRights', 'Permissions'], ['RoleGroups', 'Role groups'], ['Roles', 'Roles'], ['Assignments', 'Role assignments'], ['Applications', 'Applications'],
+  ['Scopes', 'Scopes'], ['Commands', 'Command lookup'], ['MyCmdlets', 'My cmdlets'],
   ['Visualizer', 'RBAC visualizer'], ['Drift', 'Drift'], ['Audit', 'Audit log']
 ];
 
@@ -101,8 +101,7 @@ try {
     await idle();
     if (key === 'UserRights') {
       await page.fill('#search', 'isaiah.langer@contoso.com');
-      await page.press('#search', 'Enter');
-      await idle();
+      await page.waitForTimeout(400);
     }
     if (key === 'Commands') {
       await page.fill('#search', 'set-mailb');

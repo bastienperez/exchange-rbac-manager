@@ -38,8 +38,8 @@ const groupRank =(row) => (isOwnCustom(row) ? 0 : isSynced(row) ? 2 : 1);
 const q = (v) => `'${String(v ?? '').replace(/'/g, "''")}'`;
 
 export const NAV_GROUPS = [
-  { label: 'Directory', views: ['RoleGroups', 'Roles', 'Assignments', 'Applications', 'Scopes'] },
-  { label: 'Lookup', views: ['UserRights', 'Commands', 'MyCmdlets'] },
+  { label: 'Directory', views: ['UserRights', 'RoleGroups', 'Roles', 'Assignments', 'Applications', 'Scopes'] },
+  { label: 'Lookup', views: ['Commands', 'MyCmdlets'] },
   { label: 'Analysis', views: ['Visualizer', 'Drift', 'Audit'] }
 ];
 
@@ -75,6 +75,9 @@ export const VIEWS = {
       { key: 'RoleType', header: 'Type', width: 200, mono: true, muted: true, nowrap: true },
       // Exchange returns the parent as tenant\Name: the tenant adds nothing in a single-tenant view.
       { key: 'Parent', header: 'Parent role', width: 220, show: (v) => String(v).replace(/^[^\\]+\\/, '') },
+      // Filled once the assignments and the permissions are read (enrichCounts in app.js).
+      { key: 'AssignmentCount', header: 'Assignments', width: 110, align: 'right', dim: (v) => !Number(v) },
+      { key: 'Holders', header: 'Holders', width: 90, align: 'right', dim: (v) => !Number(v) },
       { key: 'Description', header: 'Description', muted: true }
     ],
     chips: [['all', 'All'], ['built-in', 'Built-in'], ['custom', 'Custom'], ['unassigned', 'Unassigned']],
@@ -99,6 +102,8 @@ export const VIEWS = {
       { key: 'RoleAssigneeType', header: 'Assignee type', width: 150, show: assigneeTypeLabel, tip: EAC_NOTE, tipSkip: 'RoleGroup' },
       { key: 'RecipientWriteScope', header: 'Write scope', width: 220, display: writeScopeOf, dim: isDefaultScope },
       { key: 'RecipientReadScope', header: 'Read scope', width: 160, dim: isDefaultScope },
+      { key: 'Holders', header: 'Holders', width: 90, align: 'right', dim: (v) => !Number(v) },
+      { key: 'WhenCreated', header: 'Created', width: 110, format: 'date', muted: true },
       { key: 'Name', header: 'Name', width: 360, muted: true, nowrap: true }
     ],
     chips: [['all', 'All'], ['rolegroup', 'Role groups'], ['policy', 'Policies'], ['app', 'Applications'], ['delegating', 'Delegating'], ['customscope', 'Custom scope'], ['disabled', 'Disabled']],
@@ -153,19 +158,25 @@ export const VIEWS = {
     chipMatch: (row, chip) => chip === 'all' || String(row.ScopeRestrictionType || '').toLowerCase().includes(chip)
   },
   UserRights: {
-    nav: 'User rights', icon: 'user-shield', crumbs: 'RBAC / User Rights', title: 'User rights', kind: 'User right', lookup: 'user',
-    note: 'Type a UPN, alias or name and press Enter. Each row is one role the user holds, and how it is granted. Rights from an Entra admin role (Global administrator, Exchange administrator) are not listed.',
-    order: (a, b) => String(a.Via).localeCompare(String(b.Via)) || String(a.Role).localeCompare(String(b.Role)),
+    nav: 'Permissions', icon: 'user-shield', crumbs: 'RBAC / Permissions', title: 'Permissions', kind: 'Permission', noun: 'permission',
+    note: 'One row per holder and role, role groups unfolded into their members. Delegating and disabled assignments are left out, and so are the rights an Entra admin role gives (Global administrator, Exchange administrator).',
+    order: (a, b) => String(a.Who).localeCompare(String(b.Who), undefined, { sensitivity: 'base' }) || String(a.Role).localeCompare(String(b.Role)),
     command: (r) => (r.Assignment ? `Get-ManagementRoleAssignment -Identity ${q(r.Assignment)}` : ''),
-    desc: 'Effective permissions for a user: what they can run, where.',
-    placeholder: 'user@contoso.com, then Enter',
+    desc: 'Who holds which role, and where it applies.',
+    placeholder: 'Name, UPN, app, role or scope',
     columns: [
-      { key: 'Role', header: 'Role', width: 320 },
-      { key: 'Via', header: 'Granted via', width: 280 },
-      { key: 'WriteScope', header: 'Write scope', width: 220, dim: isDefaultScope },
-      { key: 'ReadScope', header: 'Read scope', width: 180, dim: isDefaultScope },
-      { key: 'Assignment', header: 'Assignment', muted: true, nowrap: true }
-    ]
+      { key: 'Who', header: 'Who', width: 240 },
+      { key: 'Type', header: 'Type', width: 80, muted: true },
+      { key: 'Role', header: 'Role', width: 280 },
+      { key: 'Via', header: 'Granted via', width: 260 },
+      { key: 'WriteScope', header: 'Write scope', width: 200, dim: isDefaultScope },
+      { key: 'ReadScope', header: 'Read scope', width: 150, dim: isDefaultScope },
+      { key: 'Address', header: 'Address', muted: true, nowrap: true }
+    ],
+    chips: [['all', 'All'], ['users', 'Users'], ['apps', 'Apps'], ['groups', 'Groups'], ['viagroup', 'Via role group'], ['direct', 'Direct']],
+    chipHideEmpty: ['groups'],
+    chipMatch: (r, chip) => chip === 'users' ? r.Type === 'User' : chip === 'apps' ? r.Type === 'App' : chip === 'groups' ? r.Type === 'Group'
+      : chip === 'viagroup' ? Boolean(r.RoleGroup) : chip === 'direct' ? !r.RoleGroup : true
   },
   Commands: {
     nav: 'Command lookup', icon: 'terminal', crumbs: 'RBAC / Command Lookup', title: 'Command lookup', kind: 'Role', lookup: 'cmdlet',

@@ -311,6 +311,16 @@ function Get-RBACWebRouteTable {
             $assignments = Get-RBACWebAssignments -Server $Server -Refresh:($Query['refresh'] -eq '1')
             , @(Get-RBACRelatedAssignments -Kind $kind -Name $name -Assignments $assignments | ConvertTo-RBACWebRow)
         }
+        'GET /api/permissions' = {
+            param($Query, $Body, $Server)
+            Assert-RBACWebConnected
+            $refresh = $Query['refresh'] -eq '1'
+            if ($refresh -or -not $Server.Cache.ContainsKey('Permissions')) {
+                $assignments = Get-RBACWebAssignments -Server $Server -Refresh:$refresh
+                $Server.Cache['Permissions'] = @(Get-RBACPermissions -Assignments $assignments)
+            }
+            , @($Server.Cache['Permissions'] | ConvertTo-RBACWebRow)
+        }
         'GET /api/users/rights' = {
             param($Query, $Body, $Server)
             Assert-RBACWebConnected

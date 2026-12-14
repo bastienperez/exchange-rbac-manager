@@ -26,7 +26,7 @@ Describe 'Route table' {
         $keys = @((Get-RBACWebRouteTable).Keys)
         foreach ($k in 'GET /api/connection', 'POST /api/connect', 'POST /api/disconnect', 'GET /api/rolegroups', 'GET /api/roles',
             'GET /api/roles/entries', 'GET /api/assignments', 'GET /api/applications', 'GET /api/scopes', 'GET /api/scopes/members',
-            'GET /api/related', 'GET /api/users/rights', 'GET /api/commands/roles', 'GET /api/commands/suggest', 'GET /api/session-cmdlets',
+            'GET /api/related', 'GET /api/users/rights', 'GET /api/permissions', 'GET /api/commands/roles', 'GET /api/commands/suggest', 'GET /api/session-cmdlets',
             'GET /api/audit', 'GET /api/baseline/compare', 'GET /api/visualizer', 'POST /api/rolegroups', 'PATCH /api/rolegroups',
             'DELETE /api/rolegroups', 'POST /api/rolegroups/copy', 'POST /api/roles', 'PATCH /api/roles', 'DELETE /api/roles',
             'POST /api/roles/entries', 'DELETE /api/roles/entries', 'POST /api/assignments', 'PATCH /api/assignments',

@@ -242,15 +242,68 @@ const LOADERS = {
   Roles: async () => { const r = await api.get('/api/roles'); state.cache.roles = r; return r; },
   Assignments: async () => { const r = await api.get('/api/assignments'); state.cache.assignments = r; return r; },
   Applications: () => api.get('/api/applications'),
+  UserRights: async () => { const r = await api.get('/api/permissions', state.permRefresh ? { refresh: '1' } : {}); state.permRefresh = false; state.cache.permissions = r; return r; },
   Scopes: async () => { const r = await api.get('/api/scopes'); state.cache.scopes = r; return r; },
   MyCmdlets: async () => (await api.get('/api/session-cmdlets')).map((c) => ({ ...c, Parameters: Array.isArray(c.Parameters) ? c.Parameters.join(' | ') : c.Parameters })),
   Drift: () => api.get('/api/baseline/compare'),
   Audit: () => api.get('/api/audit', { days: state.chip.Audit || '7' })
 };
 const LOAD_MSG = {
-  RoleGroups: 'Loading role groups', Roles: 'Loading roles', Assignments: 'Loading role assignments', Applications: 'Loading application assignments',
+  RoleGroups: 'Loading role groups', UserRights: 'Reading who holds which role', Roles: 'Loading roles', Assignments: 'Loading role assignments', Applications: 'Loading application assignments',
   Scopes: 'Loading management scopes', MyCmdlets: 'Reading the session cmdlets', Drift: 'Comparing with the built-in reference', Audit: 'Searching the admin audit log'
 };
+
+/**
+ * Assignment and holder counts on the Roles and Role assignments rows, from the
+ * cached assignments and permissions. Both are read once in the background.
+ */
+function enrichCounts() {
+  const asg = state.cache.assignments;
+  const perms = state.cache.permissions;
+  const holdersBy = (key) => {
+    const m = new Map();
+    for (const p of perms || []) {
+      const k = p[key];
+      if (!m.has(k)) m.set(k, new Set());
+      m.get(k).add(`${p.Type}|${p.Identity || p.Who}`);
+    }
+    return m;
+  };
+  if (state.data.Roles) {
+    const n = new Map();
+    for (const a of asg || []) n.set(a.Role, (n.get(a.Role) || 0) + 1);
+    const h = perms ? holdersBy('Role') : null;
+    for (const r of state.data.Roles) {
+      if (asg) r.AssignmentCount = n.get(r.Name) || 0;
+      if (h) r.Holders = (h.get(r.Name) || new Set()).size;
+    }
+  }
+  if (state.data.Assignments && perms) {
+    const h = holdersBy('Assignment');
+    for (const r of state.data.Assignments) r.Holders = (h.get(r.Name) || new Set()).size;
+  }
+}
+
+/** Read what the counts need, once, then redraw the list if it is still on screen. */
+function loadCounts() {
+  const view = state.view;
+  if (!['Roles', 'Assignments'].includes(view) || !state.conn.connected || state.loadingCounts) return;
+  const need = [];
+  if (view === 'Roles' && !state.cache.assignments) need.push(LOADERS.Assignments());
+  if (!state.cache.permissions) {
+    const q = state.permRefresh ? { refresh: '1' } : {};
+    state.permRefresh = false;
+    need.push(api.get('/api/permissions', q).then((r) => { state.cache.permissions = r; }));
+  }
+  enrichCounts();
+  if (!need.length) return;
+  state.loadingCounts = true;
+  Promise.allSettled(need).then(() => {
+    state.loadingCounts = false;
+    enrichCounts();
+    if (state.view === view) { applyFilters(); renderChips(); }
+  });
+}
 
 async function loadView(force) {
   const key = state.view;
@@ -265,16 +318,20 @@ async function loadView(force) {
     status.set('warn', 'Not connected. Connect to Exchange Online to load data.');
     return;
   }
-  if (!force && state.data[key]) { await applyFilters(); renderChips(); renderNavCount(); status.set('info', `${v.title}: ${state.data[key].length} items (cached). Refresh to read again.`); return; }
+  if (!force && state.data[key]) { enrichCounts(); await applyFilters(); renderChips(); renderNavCount(); loadCounts(); status.set('info', `${v.title}: ${state.data[key].length} items (cached). Refresh to read again.`); return; }
   try {
+    if (force && key === 'UserRights') state.permRefresh = true;
     const rows = await withLoading(LOAD_MSG[key], LOADERS[key]);
     if (state.view !== key) { state.data[key] = rows; return; }
     state.data[key] = rows;
     state.readAt[key] = new Date();
     renderReadAt();
+    if (force && key !== 'UserRights') { state.cache.permissions = null; state.permRefresh = true; }
+    enrichCounts();
     await applyFilters();
     renderChips();
     renderNavCount();
+    loadCounts();
     if (key === 'Drift') status.set(rows.length ? 'warn' : 'ok', rows.length ? `${rows.length} difference(s) against the built-in reference.` : 'No drift against the built-in reference.');
     else if (key === 'Applications') status.set('ok', `${rows.length} application assignment(s), ${rows.filter((r) => r.Reach === 'Whole organization').length} apply to the whole organization.`);
     else status.set('ok', `${v.title}: ${rows.length} loaded.`);
@@ -484,6 +541,8 @@ function rowButtons(row) {
       break;
     case 'UserRights':
       if (row.Assignment) vizLink(() => openViz('Assignment', row.Assignment));
+      if (row.Type === 'App') links.push({ label: 'All roles of this app', icon: 'diagram-project', onClick: () => openViz('Application', row.Who) });
+      if (row.RoleGroup) links.push({ label: 'Open role group', icon: 'users', onClick: () => switchView('RoleGroups', { select: row.RoleGroup }) });
       break;
     case 'Commands':
       vizLink(() => openViz('Role', row.RoleName));
@@ -513,7 +572,7 @@ function rowSub(row) {
     case 'Assignments': return `${row.Role} assigned to ${assigneeName(row)}${row.RoleAssigneeType ? ` (${assigneeTypeLabel(row.RoleAssigneeType).toLowerCase()})` : ''}${isDelegating(row) ? '. Delegating: lets the assignee grant this role, not use it' : ''}.`;
     case 'Applications': return `${row.Role} for ${row.AppName || row.Application}, ${row.Reach === 'Scoped' ? `limited to ${row.ScopeName || row.Scope}` : 'on the whole organization'}.`;
     case 'Scopes': return `${scopeTypeLabel(row.ScopeRestrictionType)} scope${scopeIsTrue(row.Exclusive) ? ', exclusive' : ''}${row.UsedBy === undefined ? '' : `, used by ${row.UsedBy} assignment${row.UsedBy === 1 ? '' : 's'}`}.${d}`;
-    case 'UserRights': return `${row.Role} for ${row.User}, granted via ${row.Via}.`;
+    case 'UserRights': return ` for ${row.Who}, granted ${row.RoleGroup ? `through the role group ${row.RoleGroup}` : 'directly'}.`;
     case 'Commands': return `Grants ${state.lookup.Commands || 'the cmdlet'}.${d}`;
     default: return d.trim() || v.desc;
   }
@@ -526,7 +585,7 @@ function rowChips(row) {
     case 'Assignments': return []; // the Where block already gives both scopes
     case 'Applications': return [];
     case 'Scopes': return [];
-    case 'UserRights': return [{ label: 'Write scope', value: row.WriteScope }];
+    case 'UserRights': return [{ label: 'Write scope', value: row.WriteScope }, { label: 'Read scope', value: row.ReadScope }];
     default: return [];
   }
 }
@@ -537,7 +596,8 @@ async function showRowDetails(row) {
   const v = VIEWS[view];
   const header = Object.fromEntries((v.columns || []).map((c) => [c.key, c.header]));
   const hidden = new Set(['Name', 'Members', 'Roles', 'MemberCount', 'RoleCount', 'Origin']);
-  const rows = Object.entries(row).filter(([k]) => !k.startsWith('_') && !(view === 'RoleGroups' && hidden.has(k))).map(([k, val]) => ({ key: header[k] || k, value: val }));
+  const hiddenPerm = new Set(['Who', 'Identity', 'RoleGroup']);
+  const rows = Object.entries(row).filter(([k]) => !k.startsWith('_') && !(view === 'RoleGroups' && hidden.has(k)) && !(view === 'UserRights' && hiddenPerm.has(k))).map(([k, val]) => ({ key: header[k] || k, value: val }));
   const { actions, links } = rowButtons(row);
   const grouped = view === 'Assignments' ? assignmentGroups(row) : view === 'Applications' ? applicationGroups(row) : view === 'Scopes' ? scopeGroups(row) : null;
   details.show({
@@ -710,6 +770,7 @@ function navigate(nav) {
   if (!nav) return;
   const view = nav.view;
   if (VIEWS[view] && VIEWS[view].lookup) switchView(view, { lookup: nav.name });
+  else if (view === 'UserRights') { state.search.UserRights = nav.name; switchView(view, { search: nav.name }); }
   else switchView(view, { select: nav.name });
 }
 

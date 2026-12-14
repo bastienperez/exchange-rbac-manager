@@ -479,7 +479,7 @@ function Get-RBACVisualizerModel {
             $asgLabel = if ($a.AssigneeDisplayName) { "$($a.AssigneeDisplayName)" } else { "$($a.RoleAssignee)" }
             $nodes.Add((New-RBACGraphNode -Id 'assignee' -Type 'assignee' -Label $asgLabel -Sub "Who: $($a.RoleAssigneeType)" -Badge 'ASSIGNEE' `
                         -Rows $asgRows -Tooltip "Assignee: $($a.RoleAssignee) ($($a.RoleAssigneeType))" `
-                        -Nav @{ view = 'UserRights'; name = "$($a.RoleAssignee)"; label = 'Look up in User Rights' }))
+                        -Nav @{ view = 'UserRights'; name = "$($a.RoleAssignee)"; label = 'Open in Permissions' }))
 
             $scopeRows = @((New-RBACGraphRow 'Write scope' $write), (New-RBACGraphRow 'Read scope' $read))
             $scopeNav = if ($customWrite) { @{ view = 'Scopes'; name = $customWrite; label = 'Open in Scopes' } } else { $null }
@@ -498,7 +498,7 @@ function Get-RBACVisualizerModel {
             $rights = @(Get-RBACUserEffectiveRoles -User $Name -Assignments $Assignments)
             $nodes.Add((New-RBACGraphNode -Id 'hub' -Type 'account' -Label $Name -Sub 'ACCOUNT' -Badge 'ACCOUNT' `
                         -Rows @(New-RBACGraphRow 'Effective roles' $rights.Count) `
-                        -Nav @{ view = 'UserRights'; name = $Name; label = 'Look up in User Rights' }))
+                        -Nav @{ view = 'UserRights'; name = $Name; label = 'Open in Permissions' }))
             for ($i = 0; $i -lt $rights.Count; $i++) {
                 $r = $rights[$i]
                 $nodes.Add((New-RBACGraphNode -Id "r$i" -Type 'role' -Label "$($r.Role)" -Sub "$($r.Via)" -Group "Scope: $($r.WriteScope)" -Badge 'ROLE' `
@@ -553,7 +553,7 @@ function Get-RBACVisualizerModel {
             for ($i = 0; $i -lt $usedBy.Count; $i++) {
                 $u = $usedBy[$i]
                 $toRights = @('RoleGroup', 'User', 'SecurityGroup') -contains "$($u.RoleAssigneeType)"
-                $nav = if ($toRights) { @{ view = 'UserRights'; name = "$($u.RoleAssignee)"; label = 'Look up in User Rights' } }
+                $nav = if ($toRights) { @{ view = 'UserRights'; name = "$($u.RoleAssignee)"; label = 'Open in Permissions' } }
                 else { @{ view = 'Assignments'; name = "$($u.Name)"; label = 'Open in Role Assignments' } }
                 $nodes.Add((New-RBACGraphNode -Id "u$i" -Type 'usedby' -Label "$($u.RoleAssignee)" -Sub "Used by: $($u.RoleAssigneeType)" -Badge 'ASSIGNEE' `
                             -Tooltip "Assignment: $($u.Name)" -Nav $nav `
@@ -657,4 +657,101 @@ function Get-RBACRoleGroupDetail {
         WriteScopes    = $scopes
         CmdletCount    = $allCmdlets.Count
     }
+}
+
+function Get-RBACPermissions {
+    <#
+    .SYNOPSIS
+        Who holds which role, with role groups unfolded into their members.
+    .DESCRIPTION
+        One row per holder and role assignment. A role group assignment gives one row
+        per member of the group (resolved with Get-Recipient, each name read once).
+        A direct assignment to a user, a security group or an application gives one
+        row. Delegating, disabled and role assignment policy rows are left out: they
+        do not let anybody run the role. Members that Entra adds through an admin role
+        (a nested Entra group) are not unfolded.
+    .PARAMETER Assignments
+        Optional assignments already read, to skip a Get-ManagementRoleAssignment call.
+    .EXAMPLE
+        Get-RBACPermissions | Where-Object Role -eq 'Mail Recipients'
+    #>
+    [CmdletBinding()]
+    param([Parameter()] [object[]]$Assignments)
+
+    if (-not $Assignments) { $Assignments = @(Get-RBACRoleAssignments) }
+
+    $recipients = @{}
+    $resolve = {
+        param($name)
+        $key = "$name"
+        if (-not $recipients.ContainsKey($key)) {
+            $r = $null
+            try { $r = Get-Recipient -Identity $key -ErrorAction Stop | Select-Object -First 1 } catch { $r = $null }
+            $recipients[$key] = $r
+        }
+        return $recipients[$key]
+    }
+    $typeOf = {
+        param($r)
+        if (-not $r) { return 'User' }
+        if ("$($r.RecipientTypeDetails)" -match 'Group') { return 'Group' }
+        return 'User'
+    }
+
+    $groupMembers = @{}
+    $rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($a in @($Assignments)) {
+        if ($a.Enabled -eq $false) { continue }
+        $delegating = "$($a.RoleAssignmentDelegationType)"
+        if ($delegating -like 'Delegating*' -or "$($a.Name)" -match '-Delegating$') { continue }
+        $type = "$($a.RoleAssigneeType)"
+        $write = Get-RBACScopeDisplay -Assignment $a -Which Write
+        $read = Get-RBACScopeDisplay -Assignment $a -Which Read
+        $base = [ordered]@{ Role = "$($a.Role)"; WriteScope = $write; ReadScope = $read; Assignment = "$($a.Name)" }
+
+        switch ($type) {
+            'RoleGroup' {
+                $gName = "$($a.RoleAssignee)"
+                if (-not $groupMembers.ContainsKey($gName)) {
+                    $names = @()
+                    try { $names = @((Get-RoleGroup -Identity $gName -ErrorAction Stop).Members | ForEach-Object { "$_" } | Where-Object { $_ }) }
+                    catch { Write-Verbose "Get-RoleGroup '$gName': $($_.Exception.Message)" }
+                    $groupMembers[$gName] = $names
+                }
+                foreach ($m in $groupMembers[$gName]) {
+                    $r = & $resolve $m
+                    $row = [ordered]@{
+                        Who     = if ($r) { "$($r.DisplayName)" } else { $m }
+                        Type    = & $typeOf $r
+                        Address = if ($r) { "$($r.PrimarySmtpAddress)" } else { '' }
+                        Via     = "Role group $gName"
+                        RoleGroup = $gName
+                        Identity  = $m
+                    }
+                    foreach ($k in $base.Keys) { $row[$k] = $base[$k] }
+                    $rows.Add([PSCustomObject]$row)
+                }
+            }
+            'ServicePrincipal' {
+                $name = if ($a.AssigneeDisplayName) { "$($a.AssigneeDisplayName)" } else { "$($a.RoleAssignee)" }
+                $row = [ordered]@{ Who = $name; Type = 'App'; Address = "$($a.RoleAssignee)"; Via = 'Direct'; RoleGroup = ''; Identity = "$($a.RoleAssignee)" }
+                foreach ($k in $base.Keys) { $row[$k] = $base[$k] }
+                $rows.Add([PSCustomObject]$row)
+            }
+            { $_ -in 'User', 'SecurityGroup', 'LinkedSecurityGroup' } {
+                $r = & $resolve $a.RoleAssignee
+                $row = [ordered]@{
+                    Who     = if ($r) { "$($r.DisplayName)" } else { "$($a.RoleAssignee)" }
+                    Type    = if ($type -eq 'User') { 'User' } else { 'Group' }
+                    Address = if ($r) { "$($r.PrimarySmtpAddress)" } else { '' }
+                    Via     = 'Direct'
+                    RoleGroup = ''
+                    Identity  = "$($a.RoleAssignee)"
+                }
+                foreach ($k in $base.Keys) { $row[$k] = $base[$k] }
+                $rows.Add([PSCustomObject]$row)
+            }
+        }
+    }
+    return @($rows)
 }

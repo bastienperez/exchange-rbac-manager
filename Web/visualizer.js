@@ -503,7 +503,7 @@ export function createVisualizer(host, { onNodeClick, onStatus } = {}) {
       id: `m${i}`, type: 'member', label: r.Name, sub: r.RecipientTypeDetails, badge: 'RECIPIENT', color: FAMILY(r.RecipientTypeDetails).color,
       tooltip: `${r.Name} (${r.RecipientTypeDetails})`,
       rows: [{ key: 'Type', value: r.RecipientTypeDetails }, { key: 'Primary SMTP', value: r.PrimarySmtpAddress }, { key: 'Organizational unit', value: r.OrganizationalUnit }],
-      nav: { view: 'UserRights', name: r.PrimarySmtpAddress || r.Name, label: 'Look up in User Rights' }
+      nav: { view: 'UserRights', name: r.PrimarySmtpAddress || r.Name, label: 'Open in Permissions' }
     });
     if (recips.length <= 5) {
       recips.forEach((r, i) => { list.push(mk(r, i)); links.push({ source: 'scope', target: `m${i}`, kind: 'member' }); });
