@@ -232,7 +232,8 @@ function Get-RBACWebRouteTable {
             $assignments = Get-RBACWebAssignments -Server $Server
             $roles = if ($Server.Cache.ContainsKey('Roles')) { $Server.Cache['Roles'] } else { $null }
             try {
-                $d = Get-RBACRoleGroupDetail -Name $name -Assignments $assignments -Roles $roles
+                $skip = (Get-RBACWebParam -Source $Query -Name 'cmdlets') -eq '0'
+                $d = Get-RBACRoleGroupDetail -Name $name -Assignments $assignments -Roles $roles -SkipCmdlets:$skip
             }
             catch [System.Management.Automation.ItemNotFoundException] { Stop-RBACWebRoute -Status 404 -Message "$($_.Exception.Message)" }
             catch { Stop-RBACWebRoute -Status 404 -Message "Could not read role group '$name'." -Detail "$($_.Exception.Message)" }

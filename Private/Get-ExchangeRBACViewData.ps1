@@ -647,7 +647,8 @@ function Get-RBACRoleGroupDetail {
         [Parameter(Mandatory = $true)] [string]$Name,
         [Parameter()] [object[]]$Assignments,
         [Parameter()] [object[]]$Roles,
-        [Parameter()] [int]$MemberCap = 200
+        [Parameter()] [int]$MemberCap = 200,
+        [Parameter()] [switch]$SkipCmdlets
     )
 
     $group = Get-RoleGroup -Identity $Name -ErrorAction Stop | Select-Object -First 1
@@ -673,14 +674,14 @@ function Get-RBACRoleGroupDetail {
     $allCmdlets = @{}
     $roleRows = foreach ($roleName in @($group.Roles | ForEach-Object { "$_" } | Where-Object { $_ })) {
         $cmdlets = @()
-        try { $cmdlets = @(Get-RBACRoleEntries -Role $roleName | ForEach-Object { ("$_" -split '\\')[-1] }) } catch { $cmdlets = @() }
+        if (-not $SkipCmdlets) { try { $cmdlets = @(Get-RBACRoleEntries -Role $roleName | ForEach-Object { ("$_" -split '\\')[-1] }) } catch { $cmdlets = @() } }
         foreach ($c in $cmdlets) { $allCmdlets[$c] = $true }
         $info = $roleByName[$roleName]
         [PSCustomObject][ordered]@{
             Name    = $roleName
             Origin  = if ($info) { "$($info.Origin)" } else { '' }
             Parent  = if ($info) { "$($info.Parent)" } else { '' }
-            Cmdlets = $cmdlets
+            Cmdlets = if ($SkipCmdlets) { $null } else { $cmdlets }
         }
     }
 
@@ -711,7 +712,7 @@ function Get-RBACRoleGroupDetail {
         Roles          = @($roleRows)
         Assignments    = $related
         WriteScopes    = $scopes
-        CmdletCount    = $allCmdlets.Count
+        CmdletCount    = if ($SkipCmdlets) { $null } else { $allCmdlets.Count }
     }
 }
 

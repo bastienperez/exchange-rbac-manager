@@ -713,14 +713,20 @@ function cmdletGroups(entries) {
   return box;
 }
 
-/** Members, roles with their cmdlets, and assignments of a role group, read from the data layer. */
+/**
+ * Members, roles and assignments of a role group. A first quick read (no cmdlets) fills
+ * the drawer; the cmdlets of every role come in a second read, as it takes a while on
+ * groups with many roles. Each role folds its cmdlet list behind a count.
+ */
 async function roleGroupDrawer(row) {
-  const d = await api.get('/api/rolegroups/detail', { name: row.Name });
-  if (!details.isOpen() || state.view !== 'RoleGroups' || rowTitle(table.selected() || {}) !== row.Name) return;
-  details.setChip('Cmdlets', d.CmdletCount);
+  const still = () => details.isOpen() && state.view === 'RoleGroups' && rowTitle(table.selected() || {}) === row.Name;
+  const loading = details.addBlock('Members and roles', el('p', { class: 'hint', text: 'Loading members, roles and assignments...' }), true);
+  let d;
+  try { d = await api.get('/api/rolegroups/detail', { name: row.Name, cmdlets: '0' }); }
+  finally { if (loading) loading.remove(); }
+  if (!still()) return;
   details.setChip('Write scope', (d.WriteScopes || []).join(', ') || 'Organization');
   details.addRows([
-    { key: 'Write scope', value: (d.Assignments || []).map((a) => a.WriteScope).filter(Boolean).join('; ') || 'Organization' },
     { key: 'Managed by', value: (d.ManagedBy || []).join(', ') },
     { key: 'Created', value: d.WhenCreated ? text(d.WhenCreated, 'date') : '' }
   ]);
@@ -729,30 +735,45 @@ async function roleGroupDrawer(row) {
 
   const members = el('table', { class: 'mini' }, el('colgroup', {}, el('col', { class: 'c-name' }), el('col', { class: 'c-mail' }), el('col')));
   const mb = el('tbody');
-  for (const m of d.Members || []) mb.append(el('tr', {}, el('td', { text: m.Name, title: m.Name }), el('td', { class: 's', text: m.PrimarySmtpAddress || '-', title: m.PrimarySmtpAddress || '' }), el('td', { class: 's', text: m.Department || m.RecipientTypeDetails || '' })));
+  for (const m of d.Members || []) {
+    const kind = m.Resolved === false ? 'Group or account (not a recipient)' : (m.Department || m.RecipientTypeDetails || '');
+    mb.append(el('tr', {}, el('td', { text: m.Name, title: m.Name }), el('td', { class: 's', text: m.PrimarySmtpAddress || '-', title: m.PrimarySmtpAddress || '' }), el('td', { class: 's', text: kind, title: kind })));
+  }
   members.append(mb);
   const memberBox = el('div', {}, members);
   if (!(d.Members || []).length) memberBox.replaceChildren(el('p', { class: 'dempty', text: 'No members.' }));
   if (d.MemberCount > d.MembersShown) memberBox.append(el('p', { class: 'hint', text: `Showing ${d.MembersShown} of ${d.MemberCount} members.` }));
+
+  const roles = el('div', { class: 'role-list' });
+  const drawRoles = (list, withCmdlets) => {
+    roles.replaceChildren();
+    for (const r of list) {
+      const nameBtn = el('button', { type: 'button', class: 'link-btn', text: r.Name });
+      nameBtn.addEventListener('click', () => navigate({ view: 'Roles', name: r.Name }));
+      const meta = [r.Origin === 'Custom' ? 'custom' : (r.Origin ? r.Origin.toLowerCase() : ''), r.Parent ? `parent ${r.Parent}` : ''].filter(Boolean).join(', ');
+      const n = (r.Cmdlets || []).length;
+      const fold = withCmdlets
+        ? el('details', { class: 'cm-fold' }, el('summary', { text: `${n} cmdlet${n === 1 ? '' : 's'}` }), el('div', { class: 'cm', text: n ? r.Cmdlets.join(', ') : 'No cmdlet.' }))
+        : el('span', { class: 'muted', text: 'cmdlets loading...' });
+      roles.append(el('div', { class: 'role-item' }, el('div', { class: 'role-line' }, el('b', {}, nameBtn), meta ? el('span', { class: 'muted', text: meta }) : '', fold)));
+    }
+    if (!list.length) roles.append(el('p', { class: 'dempty', text: 'No roles.' }));
+  };
+  drawRoles(d.Roles || [], false);
+
   details.addBlock(`Members (${d.MemberCount})`, memberBox, true);
-
-  const roles = el('div');
-  for (const r of d.Roles || []) {
-    const nameBtn = el('button', { type: 'button', class: 'link-btn', text: r.Name });
-    nameBtn.addEventListener('click', () => navigate({ view: 'Roles', name: r.Name }));
-    const meta = [r.Origin === 'Custom' ? 'custom' : (r.Origin ? r.Origin.toLowerCase() : ''), r.Parent ? `parent ${r.Parent}` : ''].filter(Boolean).join(', ');
-    roles.append(el('div', { class: 'role-item' },
-      el('div', {}, el('b', {}, nameBtn), meta ? `, ${meta}` : ''),
-      el('div', { class: 'cm', text: (r.Cmdlets || []).length ? r.Cmdlets.join(', ') : 'No cmdlet.' })));
-  }
-  if (!(d.Roles || []).length) roles.append(el('p', { class: 'dempty', text: 'No roles.' }));
   details.addBlock(`Roles (${(d.Roles || []).length})`, roles, true);
-
   details.addSection(`Assignments (${(d.Assignments || []).length})`, (d.Assignments || []).map((a) => ({
     text: a.Name, note: `write scope ${a.CustomScope || a.WriteScope || 'Organization'}${a.Enabled === false ? ', disabled' : ''}`, nav: { view: 'Assignments', name: a.Name }
   })), true);
-}
 
+  try {
+    const full = await api.get('/api/rolegroups/detail', { name: row.Name });
+    if (!still()) return;
+    details.setChip('Cmdlets', full.CmdletCount);
+    drawRoles(full.Roles || [], true);
+  } catch (e) { if (still()) drawRoles(d.Roles || [], false); reportError('Could not read the cmdlets of the roles', e); }
+}
 /**
  * Every view makes room for the drawer, so it never hides rows or the visualizer's
  * tools (Export PNG sat under it). The visualizer fits its graph to the space left.
