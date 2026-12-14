@@ -138,6 +138,7 @@ export function createTable(host, { onSelect, onOpen, onFilter } = {}) {
     const raw = col.display ? text(row[col.key]) : '';
     const hover = raw && raw !== full ? `${full} (${raw})` : full;
     td.title = col.tip && text(value) !== col.tipSkip ? `${hover}. ${col.tip}` : hover;
+    if (display === 'Read only') td.title = 'Read only: this role has no write cmdlets';
     const tone = col.badge ? col.badge(display) : null;
     if (tone) {
       td.append(el('span', { class: 'badge badge-' + tone, text: display }));

@@ -511,7 +511,7 @@ function rowButtons(row) {
   const del = (kind, path, reload) => actions.push({ label: 'Delete', icon: 'trash', danger: true, onClick: () => deleteObject(kind, path, row.Name, reload) });
   switch (key) {
     case 'RoleGroups':
-      vizLink(() => visualizeRelated('RoleGroup', row.Name)); auditLink(row.Name);
+      vizLink(() => openViz('RoleGroup', row.Name)); auditLink(row.Name);
       edit(() => editRoleGroup(row));
       actions.push({ label: 'Copy group', icon: 'copy', onClick: () => copyRoleGroup(row) });
       del('role group', '/api/rolegroups', ['RoleGroups']);
@@ -967,6 +967,7 @@ async function drawViz() {
       ? 'One assignment in the centre, three spokes out: Role, Assignee, Scope.'
       : kind === 'User' ? 'Every role the account holds, with how it is granted and where it applies.'
         : kind === 'Application' ? 'Every role the application holds, each with the scope it is limited to.'
+        : kind === 'RoleGroup' ? 'The members of the group, the roles they receive, and the scope each role is limited to.'
         : 'Every cmdlet the role grants, grouped by verb, and the assignments that use it.';
     renderTools();
     status.set('ok', `${kind} ${name}: ${model.nodes.length} node(s).`);

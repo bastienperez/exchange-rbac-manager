@@ -335,6 +335,7 @@ function Get-RBACScopeDisplay {
     if ($name) { return $name }
     $fallback = if ($Which -eq 'Write') { "$($Assignment.RecipientWriteScope)" } else { "$($Assignment.RecipientReadScope)" }
     $fallback = $fallback.Trim()
+    if ($Which -eq 'Write' -and @('NoScope', 'None') -contains $fallback) { return 'Read only' }
     if (-not $fallback) { return 'Organization' }
     return $fallback
 }
@@ -407,7 +408,7 @@ function New-RBACGraphRow {
 function Get-RBACVisualizerModel {
     <#
     .SYNOPSIS
-        Graph model for the visualizer: an assignment, a user, a role or an application.
+        Graph model for the visualizer: an assignment, a user, a role, an application or a role group.
     .DESCRIPTION
         Returns { kind, meta, nodes, edges }. Nodes carry their detail rows and an
         optional nav target ({ view, name, label }) for "Open in ..." links. Colours
@@ -418,7 +419,7 @@ function Get-RBACVisualizerModel {
     #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)] [ValidateSet('Assignment', 'User', 'Role', 'Application')] [string]$Kind,
+        [Parameter(Mandatory = $true)] [ValidateSet('Assignment', 'User', 'Role', 'Application', 'RoleGroup')] [string]$Kind,
         [Parameter(Mandatory = $true)] [string]$Name,
         [Parameter()] [object[]]$Assignments
     )
@@ -543,6 +544,61 @@ function Get-RBACVisualizerModel {
             }
             $meta = [ordered]@{ title = $appLabel; roleCount = $mine.Count }
         }
+        'RoleGroup' {
+            # One role group: members on one side, roles on the other, each role to its
+            # write scope, a scope shared by several roles drawn once.
+            $group = Get-RoleGroup -Identity $Name -ErrorAction Stop | Select-Object -First 1
+            if (-not $group) { throw [System.Management.Automation.ItemNotFoundException]::new("Role group '$Name' not found.") }
+            $gName = "$($group.Name)"
+            $mine = @($Assignments | Where-Object { "$($_.RoleAssigneeType)" -eq 'RoleGroup' -and "$($_.RoleAssignee)" -eq $gName -and "$($_.RoleAssignmentDelegationType)" -notlike 'Delegating*' })
+            $memberNames = @($group.Members | ForEach-Object { "$_" } | Where-Object { $_ })
+            $nodes.Add((New-RBACGraphNode -Id 'hub' -Type 'hub' -Label $gName -Sub 'ROLE GROUP' -Badge 'ROLE GROUP' `
+                        -Tooltip "Role group: $gName" `
+                        -Rows @((New-RBACGraphRow 'Members' $memberNames.Count), (New-RBACGraphRow 'Roles' $mine.Count)) `
+                        -Nav @{ view = 'RoleGroups'; name = $gName; label = 'Open in Role Groups' }))
+            $memberCap = 40
+            for ($i = 0; $i -lt [Math]::Min($memberNames.Count, $memberCap); $i++) {
+                $m = $memberNames[$i]
+                $rcp = $null
+                try { $rcp = Get-Recipient -Identity $m -ErrorAction Stop | Select-Object -First 1 } catch { $rcp = $null }
+                $label = if ($rcp -and $rcp.DisplayName) { "$($rcp.DisplayName)" } else { $m }
+                $type = if ($rcp) { "$($rcp.RecipientTypeDetails)" } else { 'Unresolved' }
+                $addr = if ($rcp) { "$($rcp.PrimarySmtpAddress)" } else { '' }
+                $nodes.Add((New-RBACGraphNode -Id "m$i" -Type 'assignee' -Label $label -Sub "Member: $type" -Badge 'MEMBER' `
+                            -Tooltip "$label ($type)" `
+                            -Rows @((New-RBACGraphRow 'Type' $type), (New-RBACGraphRow 'Address' $addr)) `
+                            -Nav @{ view = 'UserRights'; name = $label; label = 'Open in Permissions' }))
+                $edges.Add([ordered]@{ source = 'hub'; target = "m$i"; kind = 'spoke'; group = '' })
+            }
+            if ($memberNames.Count -gt $memberCap) {
+                $nodes.Add((New-RBACGraphNode -Id 'mmore' -Type 'assignee' -Label "+$($memberNames.Count - $memberCap) more" -Sub 'Members' -Badge 'MEMBER' `
+                            -Tooltip 'Open the role group to see every member.' -Nav @{ view = 'RoleGroups'; name = $gName; label = 'Open in Role Groups' }))
+                $edges.Add([ordered]@{ source = 'hub'; target = 'mmore'; kind = 'spoke'; group = '' })
+            }
+            $scopeIds = @{}
+            for ($i = 0; $i -lt $mine.Count; $i++) {
+                $a = $mine[$i]
+                $write = Get-RBACScopeDisplay -Assignment $a -Which Write
+                $read = Get-RBACScopeDisplay -Assignment $a -Which Read
+                $nodes.Add((New-RBACGraphNode -Id "r$i" -Type 'role' -Label "$($a.Role)" -Sub 'What: Role' -Badge 'ROLE' -CmdletsRole "$($a.Role)" `
+                            -Tooltip "Assignment: $($a.Name)" `
+                            -Rows @((New-RBACGraphRow 'Assignment' $a.Name), (New-RBACGraphRow 'Write scope' $write), (New-RBACGraphRow 'Read scope' $read), (New-RBACGraphRow 'Enabled' $a.Enabled)) `
+                            -Nav @{ view = 'Assignments'; name = "$($a.Name)"; label = 'Open in Role Assignments' }))
+                $edges.Add([ordered]@{ source = 'hub'; target = "r$i"; kind = 'spoke'; group = '' })
+                if (-not $scopeIds.ContainsKey($write)) {
+                    $sid = "s$($scopeIds.Count)"
+                    $scopeIds[$write] = $sid
+                    $customWrite = Resolve-RBACScopeName -Assignment $a -Which Write
+                    $scopeNav = if ($customWrite) { @{ view = 'Scopes'; name = $customWrite; label = 'Open in Scopes' } } else { $null }
+                    $tip = if ($write -eq 'Read only') { 'This role has no write cmdlets' } else { "Write scope: $write" }
+                    $nodes.Add((New-RBACGraphNode -Id $sid -Type 'scope' -Label $write -Sub "Where. Read: $read" -Badge 'SCOPE' `
+                                -Rows @((New-RBACGraphRow 'Write scope' $write), (New-RBACGraphRow 'Read scope' $read)) `
+                                -Tooltip $tip -Nav $scopeNav))
+                }
+                $edges.Add([ordered]@{ source = "r$i"; target = $scopeIds[$write]; kind = 'spoke'; group = '' })
+            }
+            $meta = [ordered]@{ title = $gName; roleCount = $mine.Count; memberCount = $memberNames.Count }
+        }
         'Role' {
             $entries = & $readEntries $Name
             $usedBy = @($Assignments | Where-Object { "$($_.Role)" -eq $Name })
@@ -632,7 +688,7 @@ function Get-RBACRoleGroupDetail {
             [PSCustomObject][ordered]@{
                 Name        = "$($_.Name)"
                 Role        = "$($_.Role)"
-                WriteScope  = "$($_.RecipientWriteScope)"
+                WriteScope  = if (@('NoScope', 'None') -contains "$($_.RecipientWriteScope)") { 'Read only' } else { "$($_.RecipientWriteScope)" }
                 CustomScope = "$($_.CustomRecipientWriteScope)"
                 Enabled     = [bool]$_.Enabled
             }

@@ -360,7 +360,7 @@ function Get-RBACWebRouteTable {
             param($Query, $Body, $Server)
             Assert-RBACWebConnected
             $kind = Get-RBACWebParam -Source $Query -Name 'kind' -Required
-            if (@('Assignment', 'User', 'Role', 'Application') -notcontains $kind) { Stop-RBACWebRoute -Status 400 -Message 'kind must be Assignment, User, Role or Application.' }
+            if (@('Assignment', 'User', 'Role', 'Application', 'RoleGroup') -notcontains $kind) { Stop-RBACWebRoute -Status 400 -Message 'kind must be Assignment, User, Role, Application or RoleGroup.' }
             $name = Get-RBACWebParam -Source $Query -Name 'name' -Required
             $assignments = Get-RBACWebAssignments -Server $Server
             try { Get-RBACVisualizerModel -Kind $kind -Name $name -Assignments $assignments }

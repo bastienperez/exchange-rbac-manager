@@ -24,10 +24,11 @@ export const isDelegating = (r) => {
 export const writeScopeOf = (r) => {
   const named = r.CustomRecipientWriteScope || r.CustomResourceScope || r.ExclusiveRecipientWriteScope || r.RecipientAdministrativeUnitScope || r.RecipientOrganizationalUnitScope;
   if (named) return String(named);
+  if (/^(NoScope|None)$/.test(String(r.RecipientWriteScope || ''))) return 'Read only';
   return String(r.RecipientWriteScope || '').replace(/^Custom: /, '').replace(/ \(Filter: .*\)$/, '');
 };
 export const hasCustomScope = (r) => Boolean(r.CustomRecipientWriteScope || r.CustomResourceScope || r.ExclusiveRecipientWriteScope || r.RecipientAdministrativeUnitScope || r.RecipientOrganizationalUnitScope || r.CustomRecipientReadScope || r.CustomConfigWriteScope);
-const isDefaultScope = (v) => v === 'Organization';
+const isDefaultScope = (v) => v === 'Organization' || v === 'Read only';
 export const assigneeName = (r) => r.AssigneeDisplayName || r.RoleAssignee;
 const assignmentRank = (r) => (hasCustomScope(r) ? 0 : r.RoleAssigneeType === 'ServicePrincipal' ? 1 : isDelegating(r) ? 3 : 2);
 // Scopes.
