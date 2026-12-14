@@ -283,9 +283,9 @@ kbd { font: 500 10px var(--sans); color: var(--sec); border: 1px solid var(--bd)
 .dot-info { background: var(--sec); }
 .dot-warn { background: var(--accent); }
 .dot-error { background: var(--err); }
-.logpanel { position: absolute; left: 24px; right: 24px; bottom: 36px; z-index: 30; background: var(--surface); border: 1px solid var(--bd); border-radius: var(--r); box-shadow: var(--shadow-panel); }
+.logpanel { position: absolute; left: auto; right: 24px; width: min(720px, calc(100% - 48px)); bottom: 36px; z-index: 30; background: var(--surface); border: 1px solid var(--bd); border-radius: var(--r); box-shadow: var(--shadow-panel); }
 .log-tools { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--bd-subtle); }
-.log-text { margin: 0; padding: 8px 12px 10px; max-height: 220px; overflow: auto; font: 12px/1.55 var(--mono); white-space: pre-wrap; }
+.log-text { margin: 0; padding: 8px 12px 10px; max-height: 160px; overflow: auto; font: 12px/1.55 var(--mono); white-space: pre-wrap; }
 
 /* Drawer */
 .drawer { position: fixed; top: 56px; right: 0; bottom: 0; width: var(--drawer); background: var(--surface); border-left: 1px solid var(--bd); box-shadow: var(--shadow-panel); display: flex; flex-direction: column; z-index: 25; font-size: 13px; line-height: 1.5; }

@@ -11,6 +11,9 @@ export function createLog({ text, count, body, toggle }) {
     toggle.setAttribute('aria-expanded', String(open));
   };
   toggle.addEventListener('click', () => setOpen(body.hidden));
+  // Closes on a click elsewhere or Escape, so it never sits on top of the page.
+  document.addEventListener('mousedown', (e) => { if (!body.hidden && !body.contains(e.target) && !toggle.contains(e.target)) setOpen(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !body.hidden) setOpen(false); });
   const render = () => {
     text.textContent = lines.join('\n');
     count.textContent = String(lines.length);
