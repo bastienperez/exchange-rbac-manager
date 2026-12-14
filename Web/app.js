@@ -720,8 +720,19 @@ function cmdletGroups(entries) {
  */
 async function roleGroupDrawer(row) {
   const still = () => details.isOpen() && state.view === 'RoleGroups' && rowTitle(table.selected() || {}) === row.Name;
-  const loading = details.addBlock('Members and roles', el('p', { class: 'hint', text: 'Loading members, roles and assignments...' }), true);
-  let d;
+  // Loading skeleton in the 365Boost way: the real headings already in place, a grey
+  // bar with a soft shimmer where each name and its sub line will be.
+  const W = [72, 48, 86, 60, 40, 78, 54, 66];
+  const skelList = (n, from) => el('div', { class: 'skel', role: 'status' }, el('span', { class: 'sr-only', text: 'Loading' }),
+    el('ul', { class: 'skel-list', 'aria-hidden': 'true' }, ...Array.from({ length: n }, (_, i) => el('li', {},
+      el('span', { class: 'skel-bar', style: `width: ${W[(i + from) % W.length]}%` }),
+      el('span', { class: 'skel-bar sub', style: `width: ${Math.max(24, W[(i + from + 3) % W.length] - 24)}%` })))));
+  const loaders = [
+    details.addBlock('Members', skelList(2, 0), true),
+    details.addBlock('Roles', skelList(4, 2), true),
+    details.addBlock('Assignments', skelList(2, 4), true)
+  ];
+  const loading = { remove: () => loaders.forEach((b) => b && b.remove()) };  let d;
   try { d = await api.get('/api/rolegroups/detail', { name: row.Name, cmdlets: '0' }); }
   finally { if (loading) loading.remove(); }
   if (!still()) return;
@@ -733,13 +744,13 @@ async function roleGroupDrawer(row) {
   const sub = document.querySelector('#details .dh .sub');
   if (sub) sub.textContent = `Role group${d.ManagedBy && d.ManagedBy.length ? `, managed by ${d.ManagedBy.join(', ')}` : ''}.${d.Description ? ` ${d.Description}` : ''}`;
 
-  const members = el('table', { class: 'mini' }, el('colgroup', {}, el('col', { class: 'c-name' }), el('col', { class: 'c-mail' }), el('col')));
-  const mb = el('tbody');
+  // One member per line: the full name, then address and type under it, nothing cut.
+  const members = el('ul', { class: 'member-list' });
   for (const m of d.Members || []) {
-    const kind = m.Resolved === false ? 'Group or account (not a recipient)' : (m.Department || m.RecipientTypeDetails || '');
-    mb.append(el('tr', {}, el('td', { text: m.Name, title: m.Name }), el('td', { class: 's', text: m.PrimarySmtpAddress || '-', title: m.PrimarySmtpAddress || '' }), el('td', { class: 's', text: kind, title: kind })));
+    const kind = m.Resolved === false ? 'Group or account, not a mail recipient' : (m.Department || m.RecipientTypeDetails || '');
+    const meta = [m.PrimarySmtpAddress, kind].filter(Boolean).join(' · ');
+    members.append(el('li', {}, el('div', { class: 'mname', text: m.Name }), meta ? el('div', { class: 'mmeta', text: meta }) : ''));
   }
-  members.append(mb);
   const memberBox = el('div', {}, members);
   if (!(d.Members || []).length) memberBox.replaceChildren(el('p', { class: 'dempty', text: 'No members.' }));
   if (d.MemberCount > d.MembersShown) memberBox.append(el('p', { class: 'hint', text: `Showing ${d.MembersShown} of ${d.MemberCount} members.` }));

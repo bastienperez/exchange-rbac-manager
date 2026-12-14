@@ -387,3 +387,17 @@ kbd { font: 500 10px var(--sans); color: var(--sec); border: 1px solid var(--bd)
 .role-list .role-item + .role-item { margin-top: 0; }
 .cm-fold .cm { overflow-wrap: normal; word-break: keep-all; }
 
+
+/* Role group members: full names, details under them */
+.member-list { list-style: none; margin: 0; padding: 0; }
+.member-list li { padding: 7px 0; border-bottom: 1px solid var(--bd-subtle); }
+.member-list .mname { overflow-wrap: anywhere; color: var(--head); }
+.member-list .mmeta { font-size: 12px; color: var(--sec); overflow-wrap: anywhere; margin-top: 2px; }
+/* Drawer skeleton while a detail loads (same family as 365Boost css/skeleton.css) */
+.skel-list { list-style: none; margin: 0; padding: 0; }
+.skel-list li { display: grid; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--bd-subtle); }
+.skel-list li:last-child { border-bottom: 0; }
+.skel-bar { display: block; height: 12px; border-radius: 6px; background: linear-gradient(90deg, var(--bd-subtle) 25%, var(--bd) 50%, var(--bd-subtle) 75%); background-size: 200% 100%; animation: skel 1.4s ease-in-out infinite; }
+.skel-bar.sub { height: 10px; border-radius: 5px; }
+@keyframes skel { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .skel-bar { animation: none; } }
