@@ -139,8 +139,6 @@ This is the workhorse view: most "why does this user have access?" questions are
 
 ### 4. Applications
 
-![Applications](docs/screenshots/rbac-applications.png)
-
 The role assignments held by **service principals**, i.e. RBAC for Applications. It reads exactly what Role Assignments reads (Get-ManagementRoleAssignment), filtered to the assignees of type service principal, so it costs nothing extra. For each one the grid shows the role, whether it applies to the **whole organization** or to a **scope** (and which one), whether the role is built-in or custom, and the creation date of the assignment. Chips: *All*, *Whole organization*, *Scoped*, *Custom role*.
 
 Use it to audit what your automation can do in Exchange Online, and to spot an application that holds a role over the whole tenant when a scope would do. Like any assignment made straight to a service principal, these never appear in the Exchange admin center (*Roles > Admin roles* lists role groups only). Selecting a row lights up **Visualize** to draw the role, the application and its scope.
